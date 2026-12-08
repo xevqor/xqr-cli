@@ -1,0 +1,219 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/xevqor/xqr-cli/internal/xqr2"
+)
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			*s = append(*s, t)
+		}
+	}
+	return nil
+}
+
+func resolveKeyValue(val, expectedPrefix string) (string, error) {
+	clean := strings.TrimSpace(val)
+	if clean == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(clean, expectedPrefix) {
+		return clean, nil
+	}
+	raw, err := os.ReadFile(clean)
+	if err != nil {
+		return "", fmt.Errorf("cannot read key %q: %w", clean, err)
+	}
+	defer xqr2.Zeroize(raw)
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, expectedPrefix) {
+			return t, nil
+		}
+		for _, tok := range strings.Fields(t) {
+			if strings.HasPrefix(tok, expectedPrefix) {
+				return tok, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no %s* key found in %s", expectedPrefix, clean)
+}
+
+func readSecretPrompt(label string, confirm bool) (string, error) {
+	fi, err := os.Stdin.Stat()
+	if err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
+		reader := bufio.NewReader(os.Stdin)
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil && len(line) == 0 {
+			return "", errors.New("empty credential from stdin")
+		}
+		return strings.TrimRight(line, "\r\n"), nil
+	}
+	readHidden := func(prompt string) (string, error) {
+		fmt.Fprint(os.Stderr, prompt)
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+		cmdOff := exec.Command("stty", "-echo")
+		cmdOff.Stdin = os.Stdin
+		echoDisabled := cmdOff.Run() == nil
+		restore := func() {
+			if echoDisabled {
+				cmdOn := exec.Command("stty", "echo")
+				cmdOn.Stdin = os.Stdin
+				_ = cmdOn.Run()
+			}
+			fmt.Fprintln(os.Stderr)
+		}
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-sigCh:
+				restore()
+				os.Exit(130)
+			case <-done:
+			}
+		}()
+		reader := bufio.NewReader(os.Stdin)
+		line, rErr := reader.ReadString('\n')
+		close(done)
+		restore()
+		if rErr != nil && len(line) == 0 {
+			return "", rErr
+		}
+		return strings.TrimRight(line, "\r\n"), nil
+	}
+	p1, err := readHidden(label + ": ")
+	if err != nil {
+		return "", err
+	}
+	if !confirm {
+		return p1, nil
+	}
+	p2, err := readHidden("Confirm " + label + ": ")
+	if err != nil {
+		return "", err
+	}
+	if p1 != p2 {
+		return "", errors.New("passphrases do not match")
+	}
+	return p1, nil
+}
+
+func parseByteSize(s string) (int64, error) {
+	t := strings.ToUpper(strings.TrimSpace(s))
+	if t == "" || t == "0" {
+		return 0, nil
+	}
+	var mult int64 = 1
+	for _, suf := range []struct {
+		k string
+		m int64
+	}{
+		{"GB", 1024 * 1024 * 1024}, {"G", 1024 * 1024 * 1024},
+		{"MB", 1024 * 1024}, {"M", 1024 * 1024},
+		{"KB", 1024}, {"K", 1024}, {"B", 1},
+	} {
+		if strings.HasSuffix(t, suf.k) {
+			mult = suf.m
+			t = strings.TrimSuffix(t, suf.k)
+			break
+		}
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid byte size %q (use e.g. 100M, 500M, 1G)", s)
+	}
+	return n * mult, nil
+}
+
+func formatBytes(b int64) string {
+	switch {
+	case b >= 1024*1024*1024:
+		return fmt.Sprintf("%.2f GB", float64(b)/(1024*1024*1024))
+	case b >= 1024*1024:
+		return fmt.Sprintf("%.2f MB", float64(b)/(1024*1024))
+	case b >= 1024:
+		return fmt.Sprintf("%.2f KB", float64(b)/1024)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func collectInputFiles(paths []string) ([]xqr2.InputFile, error) {
+	var out []xqr2.InputFile
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		st, err := os.Stat(clean)
+		if err != nil {
+			return nil, err
+		}
+		if !st.IsDir() {
+			out = append(out, xqr2.InputFile{DiskPath: clean, RelPath: filepath.Base(clean), Size: st.Size()})
+			continue
+		}
+		baseName := filepath.Base(clean)
+		err = filepath.WalkDir(clean, func(wp string, d fs.DirEntry, wErr error) error {
+			if wErr != nil || d.IsDir() {
+				return wErr
+			}
+			info, iErr := d.Info()
+			if iErr != nil {
+				return iErr
+			}
+			rel, rErr := filepath.Rel(clean, wp)
+			if rErr != nil {
+				return rErr
+			}
+			out = append(out, xqr2.InputFile{DiskPath: wp, RelPath: filepath.ToSlash(filepath.Join(baseName, rel)), Size: info.Size()})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no files found in target path")
+	}
+	return out, nil
+}
+
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && valueFlags[a] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
+}

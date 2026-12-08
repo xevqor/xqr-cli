@@ -1,0 +1,5 @@
+dist/
+*.xqr
+*.key
+*.bak
+.DS_Store

@@ -1,0 +1,1182 @@
+package xqr2
+
+import (
+	"bytes"
+	"compress/flate"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type InputFile struct {
+	DiskPath string
+	RelPath  string
+	Size     int64
+}
+
+type EncryptOptions struct {
+	OuterFiles     []InputFile
+	HiddenFiles    []InputFile
+	OutputPath     string
+	TempDir        string
+	ModeCode       byte
+	HiddenModeCode byte
+	KdfCode        byte
+	Compress       bool
+	EccEnabled     bool
+	BucketSize     int64
+	OuterPassword  string
+	HiddenPassword string
+	KeyfilePath    string
+	RecipientPubs  []string
+	SignerPrivKey  string
+	ProgressCb     func(stage string, done, total int64)
+}
+
+type EncryptResult struct {
+	OutputPath      string
+	VaultSize       int64
+	PostSha256      string
+	OuterMeta       *Manifest
+	HiddenMeta      *Manifest
+	CompAutoSkipped bool
+	RepairedNotice  string
+}
+
+type DecryptOptions struct {
+	ArchivePath   string
+	OutputPath    string
+	Password      string
+	KeyfilePath   string
+	PrivKeyStr    string
+	TrustedSigner string
+	ProbeHidden   bool
+	ProgressCb    func(stage string, done, total int64)
+}
+
+type DecryptResult struct {
+	VolumeKind    string
+	Meta          *Manifest
+	VerifiedHex   string
+	Signed        bool
+	SignerPub     string
+	TrustedMatch  *bool
+	RepairedBytes int
+	OutputFiles   []string
+}
+
+type InspectResult struct {
+	Header        *Header
+	FileSize      int64
+	Unlocked      bool
+	VolumeKind    string
+	Meta          *Manifest
+	Signed        bool
+	SignerPub     string
+	TrustedMatch  *bool
+	RepairedBytes int
+}
+
+func SanitizeRelPath(raw string) string {
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	parts := strings.Split(norm, "/")
+	var clean []string
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		var b strings.Builder
+		for _, r := range seg {
+			if r < 0x20 || strings.ContainsRune(":*?\"<>|", r) {
+				b.WriteByte('_')
+			} else {
+				b.WriteRune(r)
+			}
+		}
+		s := strings.TrimLeft(b.String(), ".")
+		if s != "" {
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) == 0 {
+		return "file.bin"
+	}
+	return strings.Join(clean, "/")
+}
+
+type preparedEntry struct {
+	diskPath  string
+	relPath   string
+	pathBytes []byte
+	size      int64
+	preSha256 string
+}
+
+type volumeSource struct {
+	entries         []preparedEntry
+	meta            *Manifest
+	effectiveComp   bool
+	compAutoSkipped bool
+	totalPlainBytes int64
+	compMemBuf      []byte
+	compTempFile    string
+}
+
+func (vs *volumeSource) cleanup() {
+	if vs.compMemBuf != nil {
+		Zeroize(vs.compMemBuf)
+		vs.compMemBuf = nil
+	}
+	if vs.compTempFile != "" {
+		_ = os.Remove(vs.compTempFile)
+		vs.compTempFile = ""
+	}
+}
+
+func streamRawEntries(entries []preparedEntry, w io.Writer) error {
+	buf := make([]byte, ChunkSize)
+	defer Zeroize(buf)
+
+	if len(entries) == 1 {
+		f, err := os.Open(entries[0].diskPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		for {
+			n, rErr := io.ReadFull(f, buf)
+			if n > 0 {
+				if _, wErr := w.Write(buf[:n]); wErr != nil {
+					return wErr
+				}
+			}
+			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+				break
+			}
+			if rErr != nil {
+				return rErr
+			}
+		}
+		return nil
+	}
+
+	for _, e := range entries {
+		hdr := make([]byte, 4+len(e.pathBytes)+8)
+		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(e.pathBytes)))
+		copy(hdr[4:4+len(e.pathBytes)], e.pathBytes)
+		binary.LittleEndian.PutUint64(hdr[4+len(e.pathBytes):], uint64(e.size))
+		if _, err := w.Write(hdr); err != nil {
+			return err
+		}
+		f, err := os.Open(e.diskPath)
+		if err != nil {
+			return err
+		}
+		for {
+			n, rErr := io.ReadFull(f, buf)
+			if n > 0 {
+				if _, wErr := w.Write(buf[:n]); wErr != nil {
+					f.Close()
+					return wErr
+				}
+			}
+			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+				break
+			}
+			if rErr != nil {
+				f.Close()
+				return rErr
+			}
+		}
+		f.Close()
+	}
+	return nil
+}
+
+func prepareVolumeSource(files []InputFile, useComp bool, tempDir string) (*volumeSource, error) {
+	if len(files) == 0 {
+		return nil, errors.New("no input files provided")
+	}
+	var entries []preparedEntry
+	isBundle := len(files) > 1
+	bundleHasher := sha256.New()
+	buf := make([]byte, ChunkSize)
+	defer Zeroize(buf)
+
+	for _, in := range files {
+		rel := SanitizeRelPath(in.RelPath)
+		if rel == "file.bin" && in.RelPath == "" {
+			rel = SanitizeRelPath(filepath.Base(in.DiskPath))
+		}
+		st, err := os.Stat(in.DiskPath)
+		if err != nil {
+			return nil, err
+		}
+		sz := st.Size()
+		pb := []byte(rel)
+		if isBundle {
+			hdr := make([]byte, 4+len(pb)+8)
+			binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(pb)))
+			copy(hdr[4:4+len(pb)], pb)
+			binary.LittleEndian.PutUint64(hdr[4+len(pb):], uint64(sz))
+			bundleHasher.Write(hdr)
+		}
+		f, err := os.Open(in.DiskPath)
+		if err != nil {
+			return nil, err
+		}
+		fh := sha256.New()
+		for {
+			n, rErr := io.ReadFull(f, buf)
+			if n > 0 {
+				fh.Write(buf[:n])
+				if isBundle {
+					bundleHasher.Write(buf[:n])
+				}
+			}
+			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+				break
+			}
+			if rErr != nil {
+				f.Close()
+				return nil, rErr
+			}
+		}
+		f.Close()
+		entries = append(entries, preparedEntry{
+			diskPath:  in.DiskPath,
+			relPath:   rel,
+			pathBytes: pb,
+			size:      sz,
+			preSha256: hex.EncodeToString(fh.Sum(nil)),
+		})
+	}
+
+	var uncompTotal int64
+	seekIndex := make([]ManifestEntry, 0, len(entries))
+	if !isBundle {
+		uncompTotal = entries[0].size
+		seekIndex = append(seekIndex, ManifestEntry{
+			Path:   entries[0].relPath,
+			Offset: 0,
+			Size:   entries[0].size,
+			Sha256: entries[0].preSha256,
+		})
+	} else {
+		for _, e := range entries {
+			dataOff := uncompTotal + int64(4+len(e.pathBytes)+8)
+			seekIndex = append(seekIndex, ManifestEntry{
+				Path:   e.relPath,
+				Offset: dataOff,
+				Size:   e.size,
+				Sha256: e.preSha256,
+			})
+			uncompTotal = dataOff + e.size
+		}
+	}
+
+	effectiveComp := useComp
+	compAutoSkipped := false
+	if effectiveComp && uncompTotal > 4096 {
+		pr, pw := io.Pipe()
+		go func() {
+			err := streamRawEntries(entries, pw)
+			_ = pw.CloseWithError(err)
+		}()
+		sample := make([]byte, 65536)
+		nSample, err := io.ReadFull(pr, sample)
+		_ = pr.Close()
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			Zeroize(sample)
+			return nil, err
+		}
+		var compSample bytes.Buffer
+		fw, err := flate.NewWriter(&compSample, flate.DefaultCompression)
+		if err != nil {
+			Zeroize(sample)
+			return nil, err
+		}
+		_, _ = fw.Write(sample[:nSample])
+		_ = fw.Close()
+		Zeroize(sample)
+		if compSample.Len() >= (nSample*97)/100 {
+			effectiveComp = false
+			compAutoSkipped = true
+		}
+	}
+
+	vs := &volumeSource{
+		entries:         entries,
+		effectiveComp:   effectiveComp,
+		compAutoSkipped: compAutoSkipped,
+		totalPlainBytes: uncompTotal,
+	}
+
+	if effectiveComp {
+		if uncompTotal <= 67108864 {
+			var cb bytes.Buffer
+			fw, err := flate.NewWriter(&cb, flate.DefaultCompression)
+			if err != nil {
+				return nil, err
+			}
+			if err := streamRawEntries(entries, fw); err != nil {
+				_ = fw.Close()
+				return nil, err
+			}
+			if err := fw.Close(); err != nil {
+				return nil, err
+			}
+			vs.compMemBuf = cb.Bytes()
+			vs.totalPlainBytes = int64(len(vs.compMemBuf))
+		} else {
+			tf, err := os.CreateTemp(tempDir, ".xqr-comp-*.tmp")
+			if err != nil {
+				return nil, err
+			}
+			vs.compTempFile = tf.Name()
+			fw, err := flate.NewWriter(tf, flate.DefaultCompression)
+			if err != nil {
+				tf.Close()
+				vs.cleanup()
+				return nil, err
+			}
+			if err := streamRawEntries(entries, fw); err != nil {
+				_ = fw.Close()
+				tf.Close()
+				vs.cleanup()
+				return nil, err
+			}
+			if err := fw.Close(); err != nil {
+				tf.Close()
+				vs.cleanup()
+				return nil, err
+			}
+			st, err := tf.Stat()
+			tf.Close()
+			if err != nil {
+				vs.cleanup()
+				return nil, err
+			}
+			vs.totalPlainBytes = st.Size()
+		}
+	}
+
+	if !isBundle {
+		sz := vs.totalPlainBytes
+		origSz := uncompTotal
+		vs.meta = &Manifest{
+			Fmt:        "XQR2",
+			Mode:       "single",
+			Name:       filepath.Base(entries[0].relPath),
+			Size:       &sz,
+			OrigSize:   &origSz,
+			Compressed: effectiveComp,
+			Sha256:     entries[0].preSha256,
+		}
+	} else {
+		cnt := len(entries)
+		totSz := vs.totalPlainBytes
+		origTotSz := uncompTotal
+		idx := seekIndex
+		if effectiveComp {
+			idx = []ManifestEntry{}
+		}
+		vs.meta = &Manifest{
+			Fmt:           "XQR2",
+			Mode:          "bundle",
+			Count:         &cnt,
+			TotalSize:     &totSz,
+			OrigTotalSize: &origTotSz,
+			Compressed:    effectiveComp,
+			Sha256:        hex.EncodeToString(bundleHasher.Sum(nil)),
+			Index:         idx,
+		}
+		if !effectiveComp && len(vs.meta.Index) > 0 {
+			if packed, err := PackFixedMetadata(vs.meta); err != nil {
+				vs.meta.Index = []ManifestEntry{}
+			} else {
+				Zeroize(packed)
+			}
+		}
+	}
+	return vs, nil
+}
+
+func (vs *volumeSource) openStream() (io.ReadCloser, error) {
+	if vs.effectiveComp {
+		if vs.compTempFile != "" {
+			return os.Open(vs.compTempFile)
+		}
+		return io.NopCloser(bytes.NewReader(vs.compMemBuf)), nil
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		err := streamRawEntries(vs.entries, pw)
+		_ = pw.CloseWithError(err)
+	}()
+	return pr, nil
+}
+
+func encryptVolumeStream(vs *volumeSource, metaKey, dataKey []byte, metaAad, chunkPrefix string, eccEnabled bool, out io.Writer, stage string, cb func(string, int64, int64)) (int64, error) {
+	metaPlain, err := PackFixedMetadata(vs.meta)
+	if err != nil {
+		return 0, err
+	}
+	var metaIv [12]byte
+	if _, err := rand.Read(metaIv[:]); err != nil {
+		Zeroize(metaPlain)
+		return 0, err
+	}
+	metaEnc, err := gcmSeal(metaKey, metaIv[:], metaPlain, []byte(metaAad))
+	Zeroize(metaPlain)
+	if err != nil {
+		return 0, err
+	}
+	metaRaw := make([]byte, 12+len(metaEnc))
+	copy(metaRaw[0:12], metaIv[:])
+	copy(metaRaw[12:], metaEnc)
+	metaDisk := EncodeDiskBlock(metaRaw, eccEnabled)
+	if _, err := out.Write(metaDisk); err != nil {
+		Zeroize(metaRaw)
+		return 0, err
+	}
+	written := int64(len(metaDisk))
+	Zeroize(metaRaw)
+
+	streamReader, err := vs.openStream()
+	if err != nil {
+		return written, err
+	}
+	defer streamReader.Close()
+
+	buf := make([]byte, ChunkSize)
+	defer Zeroize(buf)
+	var processed int64
+	var idx uint32
+
+	for {
+		n, rErr := io.ReadFull(streamReader, buf)
+		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			return written, rErr
+		}
+		if n == 0 && !(vs.totalPlainBytes == 0 && idx == 0) {
+			break
+		}
+		processed += int64(n)
+		isLast := processed >= vs.totalPlainBytes
+		var iv [12]byte
+		if _, err := rand.Read(iv[:]); err != nil {
+			return written, err
+		}
+		ct, err := gcmSeal(dataKey, iv[:], buf[:n], MakeChunkAad(chunkPrefix, idx, isLast))
+		idx++
+		if err != nil {
+			return written, err
+		}
+		rawChunk := make([]byte, 12+len(ct))
+		copy(rawChunk[0:12], iv[:])
+		copy(rawChunk[12:], ct)
+		diskChunk := EncodeDiskBlock(rawChunk, eccEnabled)
+		if _, err := out.Write(diskChunk); err != nil {
+			Zeroize(rawChunk)
+			return written, err
+		}
+		written += int64(len(diskChunk))
+		Zeroize(rawChunk)
+		if cb != nil {
+			cb(stage, processed, vs.totalPlainBytes)
+		}
+		if isLast {
+			break
+		}
+	}
+	return written, nil
+}
+
+func writeRandomNoise(w io.Writer, count int64) error {
+	if count <= 0 {
+		return nil
+	}
+	buf := make([]byte, 65536)
+	defer Zeroize(buf)
+	rem := count
+	for rem > 0 {
+		step := int64(len(buf))
+		if rem < step {
+			step = rem
+		}
+		if _, err := rand.Read(buf[:step]); err != nil {
+			return err
+		}
+		if _, err := w.Write(buf[:step]); err != nil {
+			return err
+		}
+		rem -= step
+	}
+	return nil
+}
+
+func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
+	decoy := len(opts.HiddenFiles) > 0
+	if opts.ModeCode == 0 {
+		if len(opts.RecipientPubs) > 0 && opts.OuterPassword != "" {
+			opts.ModeCode = 3
+		} else if len(opts.RecipientPubs) > 0 {
+			opts.ModeCode = 2
+		} else {
+			opts.ModeCode = 1
+		}
+	}
+	if decoy && opts.HiddenModeCode == 0 {
+		opts.HiddenModeCode = opts.ModeCode
+	}
+	if opts.KdfCode == 0 {
+		opts.KdfCode = 1
+	}
+	iter := KdfIterations(opts.KdfCode)
+
+	var kfDigest []byte
+	if opts.KeyfilePath != "" {
+		kf, err := os.Open(opts.KeyfilePath)
+		if err != nil {
+			return nil, err
+		}
+		kfDigest, err = DeriveKeyfileDigest512(kf)
+		kf.Close()
+		if err != nil {
+			return nil, err
+		}
+		defer Zeroize(kfDigest)
+	}
+
+	var outerSalt, hiddenSalt [16]byte
+	if _, err := rand.Read(outerSalt[:]); err != nil {
+		return nil, err
+	}
+	if _, err := rand.Read(hiddenSalt[:]); err != nil {
+		return nil, err
+	}
+
+	outerSource, err := prepareVolumeSource(opts.OuterFiles, opts.Compress, opts.TempDir)
+	if err != nil {
+		return nil, err
+	}
+	defer outerSource.cleanup()
+
+	actualComp := outerSource.effectiveComp
+	var hiddenSource *volumeSource
+	if decoy {
+		hiddenSource, err = prepareVolumeSource(opts.HiddenFiles, actualComp, opts.TempDir)
+		if err != nil {
+			return nil, err
+		}
+		defer hiddenSource.cleanup()
+		actualComp = hiddenSource.effectiveComp
+	}
+
+	hdr48, err := BuildHeader(opts.ModeCode, opts.KdfCode, actualComp, opts.EccEnabled, outerSalt, hiddenSalt)
+	if err != nil {
+		return nil, err
+	}
+
+	var outerFek [32]byte
+	if _, err := rand.Read(outerFek[:]); err != nil {
+		return nil, err
+	}
+	defer Zeroize(outerFek[:])
+
+	outerKeyring, err := BuildKeyring(outerFek[:], opts.ModeCode, outerSalt[:], iter, opts.OuterPassword, kfDigest, opts.RecipientPubs, "OUT", hdr48)
+	if err != nil {
+		return nil, err
+	}
+	if opts.SignerPrivKey != "" {
+		if err := SignManifest(opts.SignerPrivKey, hdr48, outerSource.meta); err != nil {
+			return nil, err
+		}
+	}
+	outerMetaKey, outerDataKey, err := ExpandFekKeys(outerFek[:], outerSalt[:])
+	if err != nil {
+		return nil, err
+	}
+	defer Zeroize(outerMetaKey)
+	defer Zeroize(outerDataKey)
+
+	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0700); err != nil {
+		return nil, err
+	}
+	outFile, err := os.Create(opts.OutputPath)
+	if err != nil {
+		return nil, err
+	}
+	success := false
+	defer func() {
+		outFile.Close()
+		if !success {
+			_ = os.Remove(opts.OutputPath)
+		}
+	}()
+
+	vaultHasher := sha256.New()
+	teeOut := io.MultiWriter(outFile, vaultHasher)
+	var totalWritten int64
+
+	hdrDisk := EncodeHeaderBlock(hdr48, opts.EccEnabled)
+	if _, err := teeOut.Write(hdrDisk); err != nil {
+		return nil, err
+	}
+	totalWritten += int64(len(hdrDisk))
+
+	outerKrDisk := EncodeDiskBlock(outerKeyring, opts.EccEnabled)
+	if _, err := teeOut.Write(outerKrDisk); err != nil {
+		return nil, err
+	}
+	totalWritten += int64(len(outerKrDisk))
+
+	wOuter, err := encryptVolumeStream(outerSource, outerMetaKey, outerDataKey, "XQR2:OUTER-META", "XQR2:OUT:", opts.EccEnabled, teeOut, "OUTER", opts.ProgressCb)
+	if err != nil {
+		return nil, err
+	}
+	totalWritten += wOuter
+
+	if decoy {
+		remAlign := (HiddenAlign - (totalWritten % HiddenAlign)) % HiddenAlign
+		if err := writeRandomNoise(teeOut, remAlign); err != nil {
+			return nil, err
+		}
+		totalWritten += remAlign
+
+		var hiddenFek [32]byte
+		if _, err := rand.Read(hiddenFek[:]); err != nil {
+			return nil, err
+		}
+		defer Zeroize(hiddenFek[:])
+
+		hidRecips := opts.RecipientPubs
+		if opts.HiddenModeCode == 1 {
+			hidRecips = nil
+		}
+		hiddenKeyring, err := BuildKeyring(hiddenFek[:], opts.HiddenModeCode, hiddenSalt[:], iter, opts.HiddenPassword, kfDigest, hidRecips, "HID", hdr48)
+		if err != nil {
+			return nil, err
+		}
+		if opts.SignerPrivKey != "" {
+			if err := SignManifest(opts.SignerPrivKey, hdr48, hiddenSource.meta); err != nil {
+				return nil, err
+			}
+		}
+		hiddenMetaKey, hiddenDataKey, err := ExpandFekKeys(hiddenFek[:], hiddenSalt[:])
+		if err != nil {
+			return nil, err
+		}
+		defer Zeroize(hiddenMetaKey)
+		defer Zeroize(hiddenDataKey)
+
+		hidKrDisk := EncodeDiskBlock(hiddenKeyring, opts.EccEnabled)
+		if _, err := teeOut.Write(hidKrDisk); err != nil {
+			return nil, err
+		}
+		totalWritten += int64(len(hidKrDisk))
+
+		wHidden, err := encryptVolumeStream(hiddenSource, hiddenMetaKey, hiddenDataKey, "XQR2:HIDDEN-META", "XQR2:HID:", opts.EccEnabled, teeOut, "HIDDEN", opts.ProgressCb)
+		if err != nil {
+			return nil, err
+		}
+		totalWritten += wHidden
+	}
+
+	if opts.BucketSize > 0 {
+		remBucket := (opts.BucketSize - (totalWritten % opts.BucketSize)) % opts.BucketSize
+		if err := writeRandomNoise(teeOut, remBucket); err != nil {
+			return nil, err
+		}
+		totalWritten += remBucket
+	} else if decoy {
+		var rndTail [4]byte
+		_, _ = rand.Read(rndTail[:])
+		extraTail := int64(32768 + (binary.LittleEndian.Uint32(rndTail[:]) % 98304))
+		if err := writeRandomNoise(teeOut, extraTail); err != nil {
+			return nil, err
+		}
+		totalWritten += extraTail
+	}
+
+	if err := outFile.Sync(); err != nil {
+		return nil, err
+	}
+	success = true
+
+	res := &EncryptResult{
+		OutputPath:      opts.OutputPath,
+		VaultSize:       totalWritten,
+		PostSha256:      hex.EncodeToString(vaultHasher.Sum(nil)),
+		OuterMeta:       outerSource.meta,
+		CompAutoSkipped: outerSource.compAutoSkipped,
+	}
+	if decoy {
+		res.HiddenMeta = hiddenSource.meta
+	}
+	return res, nil
+}
+
+type unlockedVolume struct {
+	hdr           *Header
+	volumeKind    string
+	meta          *Manifest
+	metaKey       []byte
+	dataKey       []byte
+	chunkOffset   int64
+	chunkPrefix   string
+	compressed    bool
+	signed        bool
+	signerPub     string
+	trustedMatch  *bool
+	repairedBytes int
+}
+
+func (uv *unlockedVolume) zeroize() {
+	Zeroize(uv.metaKey)
+	Zeroize(uv.dataKey)
+}
+
+func readDiskBlockAt(f *os.File, fileSize, offset int64, expectedRawLen int, eccEnabled bool) ([]byte, int, error) {
+	diskLen := int64(expectedRawLen)
+	if eccEnabled {
+		diskLen = int64(RsEncodedLen(expectedRawLen))
+	}
+	if offset+diskLen > fileSize {
+		return nil, 0, errors.New("truncated .xqr envelope block")
+	}
+	raw := make([]byte, diskLen)
+	if _, err := f.ReadAt(raw, offset); err != nil {
+		return nil, 0, err
+	}
+	return DecodeDiskBlock(raw, expectedRawLen, eccEnabled)
+}
+
+func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, privKeyStr, trustedSigner string, probeHidden bool) (*unlockedVolume, error) {
+	hdr, afterHdrOff, err := ReadArchiveHeader(f, fileSize)
+	if err != nil {
+		return nil, err
+	}
+	repaired := hdr.RepairedHdr
+	krDiskLen := int64(V2KeyringLen)
+	metaDiskLen := int64(12 + V2MetaCipherLen)
+	if hdr.EccEnabled {
+		krDiskLen = int64(RsEncodedLen(V2KeyringLen))
+		metaDiskLen = int64(RsEncodedLen(12 + V2MetaCipherLen))
+	}
+
+	outerKr, repKr, err := readDiskBlockAt(f, fileSize, afterHdrOff, V2KeyringLen, hdr.EccEnabled)
+	if err != nil {
+		return nil, err
+	}
+	repaired += repKr
+
+	if fek, err := UnwrapKeyring(outerKr, hdr.ModeCode, hdr.OuterSalt[:], hdr.Iterations, password, kfDigest, privKeyStr, "OUT", hdr.Raw48); err == nil {
+		defer Zeroize(fek)
+		metaKey, dataKey, err := ExpandFekKeys(fek, hdr.OuterSalt[:])
+		if err != nil {
+			return nil, err
+		}
+		metaBlk, repMeta, err := readDiskBlockAt(f, fileSize, afterHdrOff+krDiskLen, 12+V2MetaCipherLen, hdr.EccEnabled)
+		if err != nil {
+			Zeroize(metaKey)
+			Zeroize(dataKey)
+			return nil, err
+		}
+		plainMeta, err := gcmOpen(metaKey, metaBlk[:12], metaBlk[12:], []byte("XQR2:OUTER-META"))
+		if err != nil {
+			Zeroize(metaKey)
+			Zeroize(dataKey)
+			return nil, err
+		}
+		meta, err := UnpackFixedMetadata(plainMeta)
+		Zeroize(plainMeta)
+		if err != nil {
+			Zeroize(metaKey)
+			Zeroize(dataKey)
+			return nil, err
+		}
+		signed, sigPub, err := VerifyManifest(hdr.Raw48, meta)
+		if err != nil {
+			Zeroize(metaKey)
+			Zeroize(dataKey)
+			return nil, err
+		}
+		var trustedMatch *bool
+		if signed && strings.TrimSpace(trustedSigner) != "" {
+			m := strings.TrimSpace(trustedSigner) == sigPub
+			trustedMatch = &m
+		}
+		return &unlockedVolume{
+			hdr:           hdr,
+			volumeKind:    "OUTER",
+			meta:          meta,
+			metaKey:       metaKey,
+			dataKey:       dataKey,
+			chunkOffset:   afterHdrOff + krDiskLen + metaDiskLen,
+			chunkPrefix:   "XQR2:OUT:",
+			compressed:    meta.Compressed,
+			signed:        signed,
+			signerPub:     sigPub,
+			trustedMatch:  trustedMatch,
+			repairedBytes: repaired + repMeta,
+		}, nil
+	}
+
+	if probeHidden && (password != "" || strings.TrimSpace(privKeyStr) != "") {
+		maxPos := fileSize - (krDiskLen + metaDiskLen)
+		for pos := int64(HiddenAlign); pos <= maxPos; pos += HiddenAlign {
+			hKr, hRepKr, err := readDiskBlockAt(f, fileSize, pos, V2KeyringLen, hdr.EccEnabled)
+			if err != nil {
+				continue
+			}
+			var hFek []byte
+			if hdr.ModeCode != 1 {
+				hFek, _ = UnwrapKeyring(hKr, hdr.ModeCode, hdr.HiddenSalt[:], hdr.Iterations, password, kfDigest, privKeyStr, "HID", hdr.Raw48)
+			}
+			if hFek == nil && password != "" {
+				hFek, _ = UnwrapKeyring(hKr, 1, hdr.HiddenSalt[:], hdr.Iterations, password, kfDigest, "", "HID", hdr.Raw48)
+			}
+			if hFek == nil {
+				continue
+			}
+			metaKey, dataKey, err := ExpandFekKeys(hFek, hdr.HiddenSalt[:])
+			Zeroize(hFek)
+			if err != nil {
+				continue
+			}
+			hMetaBlk, hRepMeta, err := readDiskBlockAt(f, fileSize, pos+krDiskLen, 12+V2MetaCipherLen, hdr.EccEnabled)
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				continue
+			}
+			plainMeta, err := gcmOpen(metaKey, hMetaBlk[:12], hMetaBlk[12:], []byte("XQR2:HIDDEN-META"))
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				continue
+			}
+			meta, err := UnpackFixedMetadata(plainMeta)
+			Zeroize(plainMeta)
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				continue
+			}
+			signed, sigPub, err := VerifyManifest(hdr.Raw48, meta)
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				return nil, err
+			}
+			var trustedMatch *bool
+			if signed && strings.TrimSpace(trustedSigner) != "" {
+				m := strings.TrimSpace(trustedSigner) == sigPub
+				trustedMatch = &m
+			}
+			return &unlockedVolume{
+				hdr:           hdr,
+				volumeKind:    "HIDDEN",
+				meta:          meta,
+				metaKey:       metaKey,
+				dataKey:       dataKey,
+				chunkOffset:   pos + krDiskLen + metaDiskLen,
+				chunkPrefix:   "XQR2:HID:",
+				compressed:    meta.Compressed,
+				signed:        signed,
+				signerPub:     sigPub,
+				trustedMatch:  trustedMatch,
+				repairedBytes: repaired + hRepKr + hRepMeta,
+			}, nil
+		}
+	}
+	return nil, errors.New("decryption failed: invalid credentials or hidden probe disabled")
+}
+
+func InspectArchive(archivePath, password, keyfilePath, privKeyStr, trustedSigner string, probeHidden bool) (*InspectResult, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	hdr, _, err := ReadArchiveHeader(f, st.Size())
+	if err != nil {
+		return nil, err
+	}
+	res := &InspectResult{
+		Header:        hdr,
+		FileSize:      st.Size(),
+		RepairedBytes: hdr.RepairedHdr,
+	}
+	if password == "" && strings.TrimSpace(privKeyStr) == "" {
+		return res, nil
+	}
+	var kfDigest []byte
+	if keyfilePath != "" {
+		kf, err := os.Open(keyfilePath)
+		if err != nil {
+			return nil, err
+		}
+		kfDigest, err = DeriveKeyfileDigest512(kf)
+		kf.Close()
+		if err != nil {
+			return nil, err
+		}
+		defer Zeroize(kfDigest)
+	}
+	uv, err := unlockVolume(f, st.Size(), password, kfDigest, privKeyStr, trustedSigner, probeHidden)
+	if err != nil {
+		return nil, err
+	}
+	defer uv.zeroize()
+	res.Unlocked = true
+	res.VolumeKind = uv.volumeKind
+	res.Meta = uv.meta
+	res.Signed = uv.signed
+	res.SignerPub = uv.signerPub
+	res.TrustedMatch = uv.trustedMatch
+	res.RepairedBytes = uv.repairedBytes
+	return res, nil
+}
+
+func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
+	f, err := os.Open(opts.ArchivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	var kfDigest []byte
+	if opts.KeyfilePath != "" {
+		kf, err := os.Open(opts.KeyfilePath)
+		if err != nil {
+			return nil, err
+		}
+		kfDigest, err = DeriveKeyfileDigest512(kf)
+		kf.Close()
+		if err != nil {
+			return nil, err
+		}
+		defer Zeroize(kfDigest)
+	}
+
+	uv, err := unlockVolume(f, st.Size(), opts.Password, kfDigest, opts.PrivKeyStr, opts.TrustedSigner, opts.ProbeHidden)
+	if err != nil {
+		return nil, err
+	}
+	defer uv.zeroize()
+
+	expectedCipherPlain := uv.meta.StreamBytes()
+	pr, pw := io.Pipe()
+	decErrCh := make(chan error, 1)
+
+	go func() {
+		off := uv.chunkOffset
+		var idx uint32
+		var decTotal int64
+		for decTotal < expectedCipherPlain || (expectedCipherPlain == 0 && idx == 0) {
+			rem := expectedCipherPlain - decTotal
+			plainLen := int64(ChunkSize)
+			if rem < plainLen {
+				plainLen = rem
+			}
+			rawChunkLen := int(12 + plainLen + 16)
+			blk, rep, err := readDiskBlockAt(f, st.Size(), off, rawChunkLen, uv.hdr.EccEnabled)
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				decErrCh <- err
+				return
+			}
+			uv.repairedBytes += rep
+			diskLen := int64(rawChunkLen)
+			if uv.hdr.EccEnabled {
+				diskLen = int64(RsEncodedLen(rawChunkLen))
+			}
+			off += diskLen
+			isLast := (decTotal + plainLen) >= expectedCipherPlain
+			plain, err := gcmOpen(uv.dataKey, blk[:12], blk[12:], MakeChunkAad(uv.chunkPrefix, idx, isLast))
+			Zeroize(blk)
+			idx++
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				decErrCh <- err
+				return
+			}
+			decTotal += int64(len(plain))
+			if _, err := pw.Write(plain); err != nil {
+				Zeroize(plain)
+				decErrCh <- err
+				return
+			}
+			Zeroize(plain)
+			if opts.ProgressCb != nil {
+				opts.ProgressCb(uv.volumeKind, decTotal, expectedCipherPlain)
+			}
+			if isLast {
+				break
+			}
+		}
+		_ = pw.Close()
+		decErrCh <- nil
+	}()
+
+	var plainStream io.Reader = pr
+	var flateReader io.ReadCloser
+	if uv.compressed {
+		flateReader = flate.NewReader(pr)
+		plainStream = flateReader
+	}
+
+	decHasher := sha256.New()
+	teeStream := io.TeeReader(plainStream, decHasher)
+	var writtenFiles []string
+
+	if uv.meta.Mode == "single" {
+		cleanName := filepath.Base(SanitizeRelPath(uv.meta.Name))
+		targetPath := opts.OutputPath
+		if targetPath == "" {
+			targetPath = "xevqor." + cleanName
+		} else if stOut, err := os.Stat(targetPath); err == nil && stOut.IsDir() {
+			targetPath = filepath.Join(targetPath, "xevqor."+cleanName)
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+			_ = pr.Close()
+			return nil, err
+		}
+		outF, err := os.Create(targetPath)
+		if err != nil {
+			_ = pr.Close()
+			return nil, err
+		}
+		copyBuf := make([]byte, ChunkSize)
+		_, copyErr := io.CopyBuffer(outF, teeStream, copyBuf)
+		Zeroize(copyBuf)
+		_ = outF.Close()
+		if flateReader != nil {
+			_ = flateReader.Close()
+		}
+		_ = pr.Close()
+		if streamErr := <-decErrCh; streamErr != nil {
+			_ = os.Remove(targetPath)
+			return nil, streamErr
+		}
+		if copyErr != nil {
+			_ = os.Remove(targetPath)
+			return nil, copyErr
+		}
+		verifiedHex := hex.EncodeToString(decHasher.Sum(nil))
+		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
+			_ = os.Remove(targetPath)
+			return nil, errors.New("internal sha-256 parity mismatch")
+		}
+		writtenFiles = append(writtenFiles, targetPath)
+	} else if uv.meta.Mode == "bundle" {
+		if uv.meta.Count == nil {
+			_ = pr.Close()
+			return nil, errors.New("corrupted bundle count")
+		}
+		outDir := opts.OutputPath
+		if outDir == "" {
+			outDir = "xevqor.bundle.extracted"
+		}
+		if err := os.MkdirAll(outDir, 0700); err != nil {
+			_ = pr.Close()
+			return nil, err
+		}
+		absRoot, err := filepath.Abs(outDir)
+		if err != nil {
+			_ = pr.Close()
+			return nil, err
+		}
+		copyBuf := make([]byte, ChunkSize)
+		defer Zeroize(copyBuf)
+
+		for i := 0; i < *uv.meta.Count; i++ {
+			var lenBuf [4]byte
+			if _, err := io.ReadFull(teeStream, lenBuf[:]); err != nil {
+				_ = pr.Close()
+				return nil, err
+			}
+			pathLen := binary.LittleEndian.Uint32(lenBuf[:])
+			if pathLen == 0 || pathLen > 4096 {
+				_ = pr.Close()
+				return nil, errors.New("invalid bundle path length")
+			}
+			pathBytes := make([]byte, pathLen)
+			if _, err := io.ReadFull(teeStream, pathBytes); err != nil {
+				_ = pr.Close()
+				return nil, err
+			}
+			relPath := SanitizeRelPath(string(pathBytes))
+			var szBuf [8]byte
+			if _, err := io.ReadFull(teeStream, szBuf[:]); err != nil {
+				_ = pr.Close()
+				return nil, err
+			}
+			fSize := binary.LittleEndian.Uint64(szBuf[:])
+			targetPath := filepath.Join(absRoot, filepath.FromSlash(relPath))
+			if !strings.HasPrefix(targetPath, absRoot+string(os.PathSeparator)) && targetPath != absRoot {
+				_ = pr.Close()
+				return nil, errors.New("blocked unsafe bundle path")
+			}
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+				_ = pr.Close()
+				return nil, err
+			}
+			outF, err := os.Create(targetPath)
+			if err != nil {
+				_ = pr.Close()
+				return nil, err
+			}
+			_, copyErr := io.CopyBuffer(outF, io.LimitReader(teeStream, int64(fSize)), copyBuf)
+			_ = outF.Close()
+			if copyErr != nil {
+				_ = pr.Close()
+				return nil, copyErr
+			}
+			writtenFiles = append(writtenFiles, targetPath)
+		}
+		_, _ = io.Copy(io.Discard, teeStream)
+		if flateReader != nil {
+			_ = flateReader.Close()
+		}
+		_ = pr.Close()
+		if streamErr := <-decErrCh; streamErr != nil {
+			return nil, streamErr
+		}
+		verifiedHex := hex.EncodeToString(decHasher.Sum(nil))
+		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
+			return nil, errors.New("internal bundle sha-256 parity mismatch")
+		}
+	} else {
+		_ = pr.Close()
+		return nil, fmt.Errorf("unsupported volume mode: %s", uv.meta.Mode)
+	}
+
+	return &DecryptResult{
+		VolumeKind:    uv.volumeKind,
+		Meta:          uv.meta,
+		VerifiedHex:   hex.EncodeToString(decHasher.Sum(nil)),
+		Signed:        uv.signed,
+		SignerPub:     uv.signerPub,
+		TrustedMatch:  uv.trustedMatch,
+		RepairedBytes: uv.repairedBytes,
+		OutputFiles:   writtenFiles,
+	}, nil
+}

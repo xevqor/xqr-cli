@@ -1,0 +1,480 @@
+package main
+
+import (
+	"crypto/rand"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/xevqor/xqr-cli/internal/xqr2"
+)
+
+const cliVersion = "xqr 2.0.0 (XQR2)"
+
+func defaultVaultName() (string, error) {
+	for i := 0; i < 32; i++ {
+		n, err := rand.Int(rand.Reader, big.NewInt(900000))
+		if err != nil {
+			return "", err
+		}
+		name := fmt.Sprintf("xevqorvault%d.xqr", 100000+n.Int64())
+		if _, err := os.Stat(name); os.IsNotExist(err) {
+			return name, nil
+		}
+	}
+	return "", errors.New("failed to allocate unique random vault filename")
+}
+
+func main() {
+	args := os.Args[1:]
+	exe, _ := os.Executable()
+	exeInfo, exeErr := os.Stat(exe)
+	for len(args) > 0 {
+		t := strings.TrimSpace(args[0])
+		if t == "" {
+			args = args[1:]
+			continue
+		}
+		if strings.Contains(t, "/") {
+			if t == os.Args[0] || (exe != "" && t == exe) || (strings.HasPrefix(t, "/") && filepath.Base(t) == filepath.Base(os.Args[0])) {
+				args = args[1:]
+				continue
+			}
+			if exeErr == nil {
+				if ti, err := os.Stat(t); err == nil && os.SameFile(exeInfo, ti) {
+					args = args[1:]
+					continue
+				}
+			}
+		}
+		break
+	}
+	if len(args) == 0 {
+		printHelp()
+		os.Exit(0)
+	}
+	sub := args[0]
+	rest := args[1:]
+	var err error
+	switch strings.ToLower(sub) {
+	case "enc", "e", "encrypt":
+		err = cmdEnc(rest)
+	case "dec", "d", "decrypt":
+		err = cmdDec(rest)
+	case "key", "k", "keygen":
+		err = cmdKey(rest)
+	case "info", "i", "inspect":
+		err = cmdInfo(rest)
+	case "help", "-h", "--help":
+		printHelp()
+	case "version", "-v", "--version":
+		fmt.Println(cliVersion)
+	default:
+		if strings.HasPrefix(sub, "-") {
+			printHelp()
+			os.Exit(2)
+		}
+		if strings.HasSuffix(strings.ToLower(sub), ".xqr") {
+			err = cmdDec(args)
+		} else {
+			err = cmdEnc(args)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printHelp() {
+	fmt.Print(`xqr - XEVQOR XQR2 Vault CLI
+
+Commands:
+  xqr enc <file/folder...>   Lock files into .xqr vault (alias: e)
+  xqr dec <vault.xqr>        Unlock .xqr vault (alias: d)
+  xqr key [sign]             Generate X25519 or Ed25519 keys (alias: k)
+  xqr info <vault.xqr>       Inspect vault header or manifest (alias: i)
+
+Shortcut:
+  xqr photo.jpg              Auto-encrypts to xevqorvault<random>.xqr
+  xqr photo.jpg.xqr          Auto-decrypts to xevqor.photo.jpg
+
+Common Flags:
+  -o <path>          Output file or folder
+  -r <pub/file>      Recipient X25519 public key (repeatable, max 4)
+  -i <priv/file>     Your X25519 private key (for decrypt)
+  -k <file>          Optional keyfile (HMAC-SHA512)
+  -s <priv/file>     Sign vault with Ed25519 sender key
+  -t <pub/file>      Verify trusted sender Ed25519 public key
+  --hidden <path>    Embed hidden volume (enc) or unlock hidden volume (dec)
+  --pad <size>       Pad vault size to bucket (e.g. 100M, 500M, 1G)
+  --max              Paranoid KDF (3,000,000 PBKDF2 iterations)
+  --no-ecc           Disable Reed-Solomon ECC
+  --no-zip           Disable DEFLATE compression
+`)
+}
+
+func modeLabel(m byte) string {
+	switch m {
+	case 1:
+		return "Passphrase"
+	case 2:
+		return "X25519"
+	case 3:
+		return "Hybrid (Passphrase + X25519)"
+	default:
+		return fmt.Sprintf("Unknown (%d)", m)
+	}
+}
+
+func cmdEnc(rawArgs []string) error {
+	fs := flag.NewFlagSet("enc", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var outPath, keyfile, signArg, padStr string
+	var recips, hiddenPaths stringList
+	var maxKdf, noEcc, noZip bool
+	fs.StringVar(&outPath, "o", "", "")
+	fs.Var(&recips, "r", "")
+	fs.StringVar(&keyfile, "k", "", "")
+	fs.StringVar(&signArg, "s", "", "")
+	fs.Var(&hiddenPaths, "hidden", "")
+	fs.StringVar(&padStr, "pad", "", "")
+	fs.BoolVar(&maxKdf, "max", false, "")
+	fs.BoolVar(&noEcc, "no-ecc", false, "")
+	fs.BoolVar(&noZip, "no-zip", false, "")
+
+	valFlags := map[string]bool{"-o": true, "-r": true, "-k": true, "-s": true, "--hidden": true, "--pad": true}
+	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
+		return err
+	}
+	targets := fs.Args()
+	if len(targets) == 0 {
+		return errors.New("specify at least one file or folder to encrypt")
+	}
+	outerFiles, err := collectInputFiles(targets)
+	if err != nil {
+		return err
+	}
+	var hiddenFiles []xqr2.InputFile
+	if len(hiddenPaths) > 0 {
+		hiddenFiles, err = collectInputFiles(hiddenPaths)
+		if err != nil {
+			return err
+		}
+	}
+	bucketBytes, err := parseByteSize(padStr)
+	if err != nil {
+		return err
+	}
+	var resolvedRecips []string
+	for _, r := range recips {
+		pk, rErr := resolveKeyValue(r, "xqrpk1_")
+		if rErr != nil {
+			return rErr
+		}
+		resolvedRecips = append(resolvedRecips, pk)
+	}
+	var signerPriv string
+	if signArg != "" {
+		signerPriv, err = resolveKeyValue(signArg, "xqrsigsk1_")
+		if err != nil {
+			return err
+		}
+	}
+	if outPath == "" {
+		var err error
+		outPath, err = defaultVaultName()
+		if err != nil {
+			return err
+		}
+	}
+	outerPass := os.Getenv("XQR_PASS")
+	if outerPass == "" && len(resolvedRecips) == 0 {
+		outerPass, err = readSecretPrompt("Password", true)
+		if err != nil {
+			return err
+		}
+		if outerPass == "" {
+			return errors.New("password cannot be empty without recipient (-r)")
+		}
+	}
+	hiddenPass := os.Getenv("XQR_HIDDEN_PASS")
+	if len(hiddenFiles) > 0 {
+		if hiddenPass == "" {
+			hiddenPass, err = readSecretPrompt("Hidden password", true)
+			if err != nil {
+				return err
+			}
+		}
+		if hiddenPass == "" {
+			return errors.New("hidden volume password cannot be empty")
+		}
+		if outerPass != "" && hiddenPass == outerPass {
+			return errors.New("hidden password must differ from outer password")
+		}
+	}
+	var kdfCode byte = 1
+	if maxKdf {
+		kdfCode = 2
+	}
+	res, err := xqr2.EncryptArchive(xqr2.EncryptOptions{
+		OuterFiles:     outerFiles,
+		HiddenFiles:    hiddenFiles,
+		OutputPath:     outPath,
+		ModeCode:       0,
+		KdfCode:        kdfCode,
+		Compress:       !noZip,
+		EccEnabled:     !noEcc,
+		BucketSize:     bucketBytes,
+		OuterPassword:  outerPass,
+		HiddenPassword: hiddenPass,
+		KeyfilePath:    keyfile,
+		RecipientPubs:  resolvedRecips,
+		SignerPrivKey:  signerPriv,
+		ProgressCb: func(stage string, done, total int64) {
+			if total > 0 {
+				fmt.Fprintf(os.Stderr, "\r[%s] %d%% (%s / %s)   ", stage, (done*100)/total, formatBytes(done), formatBytes(total))
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\r%60s\r", "")
+	fmt.Printf("Locked -> %s (%s)\n", res.OutputPath, formatBytes(res.VaultSize))
+	fmt.Printf("SHA-256: %s\n", res.PostSha256)
+	if res.HiddenMeta != nil {
+		fmt.Println("Dual-Volume: Outer + Hidden embedded")
+	}
+	return nil
+}
+
+func cmdDec(rawArgs []string) error {
+	fs := flag.NewFlagSet("dec", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var outPath, idArg, keyfile, trustArg string
+	var probeHidden bool
+	fs.StringVar(&outPath, "o", "", "")
+	fs.StringVar(&idArg, "i", "", "")
+	fs.StringVar(&keyfile, "k", "", "")
+	fs.StringVar(&trustArg, "t", "", "")
+	fs.BoolVar(&probeHidden, "hidden", false, "")
+
+	valFlags := map[string]bool{"-o": true, "-i": true, "-k": true, "-t": true}
+	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("specify a .xqr archive to decrypt")
+	}
+	archivePath := fs.Arg(0)
+
+	if idArg == "" {
+		idArg = os.Getenv("XQR_SK")
+	}
+	var privKey string
+	var err error
+	if idArg != "" {
+		privKey, err = resolveKeyValue(idArg, "xqrsk1_")
+		if err != nil {
+			return err
+		}
+	}
+	var trustedPub string
+	if trustArg != "" {
+		trustedPub, err = resolveKeyValue(trustArg, "xqrsigpk1_")
+		if err != nil {
+			return err
+		}
+	}
+
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	hdr, _, err := xqr2.ReadArchiveHeader(f, st.Size())
+	f.Close()
+	if err != nil {
+		return err
+	}
+
+	pass := os.Getenv("XQR_PASS")
+	if probeHidden && os.Getenv("XQR_HIDDEN_PASS") != "" {
+		pass = os.Getenv("XQR_HIDDEN_PASS")
+	}
+	if pass == "" {
+		if hdr.ModeCode == 2 && !probeHidden {
+			if privKey == "" {
+				return errors.New("this vault requires an X25519 private key (-i <key>)")
+			}
+		} else if hdr.ModeCode == 3 && privKey == "" && !probeHidden {
+			return errors.New("hybrid vault requires both -i <key> and passphrase")
+		} else {
+			label := "Password"
+			if probeHidden {
+				label = "Hidden password"
+			}
+			pass, err = readSecretPrompt(label, false)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	res, err := xqr2.DecryptArchive(xqr2.DecryptOptions{
+		ArchivePath:   archivePath,
+		OutputPath:    outPath,
+		Password:      pass,
+		KeyfilePath:   keyfile,
+		PrivKeyStr:    privKey,
+		TrustedSigner: trustedPub,
+		ProbeHidden:   probeHidden,
+		ProgressCb: func(stage string, done, total int64) {
+			if total > 0 {
+				fmt.Fprintf(os.Stderr, "\r[%s] %d%% (%s / %s)   ", stage, (done*100)/total, formatBytes(done), formatBytes(total))
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\r%60s\r", "")
+	fmt.Printf("Unlocked [%s] -> %d file(s), SHA-256 OK\n", res.VolumeKind, len(res.OutputFiles))
+	for _, wf := range res.OutputFiles {
+		fmt.Printf("  -> %s\n", wf)
+	}
+	if res.Signed {
+		status := "Signed by " + res.SignerPub
+		if res.TrustedMatch != nil {
+			if *res.TrustedMatch {
+				status += " [TRUSTED MATCH]"
+			} else {
+				status += " [WARNING: DOES NOT MATCH -t]"
+			}
+		}
+		fmt.Println(status)
+	}
+	if res.RepairedBytes > 0 {
+		fmt.Printf("RS-ECC Healed: %d corrupted byte(s) repaired\n", res.RepairedBytes)
+	}
+	return nil
+}
+
+func cmdInfo(rawArgs []string) error {
+	fs := flag.NewFlagSet("info", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var idArg, keyfile, trustArg string
+	var probeHidden, unlock bool
+	fs.StringVar(&idArg, "i", "", "")
+	fs.StringVar(&keyfile, "k", "", "")
+	fs.StringVar(&trustArg, "t", "", "")
+	fs.BoolVar(&probeHidden, "hidden", false, "")
+	fs.BoolVar(&unlock, "u", false, "")
+
+	valFlags := map[string]bool{"-i": true, "-k": true, "-t": true}
+	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("specify a .xqr file to inspect")
+	}
+	archivePath := fs.Arg(0)
+
+	if idArg == "" {
+		idArg = os.Getenv("XQR_SK")
+	}
+	var privKey, trustedPub string
+	var err error
+	if idArg != "" {
+		privKey, err = resolveKeyValue(idArg, "xqrsk1_")
+		if err != nil {
+			return err
+		}
+	}
+	if trustArg != "" {
+		trustedPub, err = resolveKeyValue(trustArg, "xqrsigpk1_")
+		if err != nil {
+			return err
+		}
+	}
+	pass := os.Getenv("XQR_PASS")
+	if (unlock || probeHidden) && pass == "" && privKey == "" {
+		pass, err = readSecretPrompt("Password", false)
+		if err != nil {
+			return err
+		}
+	}
+	res, err := xqr2.InspectArchive(archivePath, pass, keyfile, privKey, trustedPub, probeHidden)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Archive : %s (%s)\n", archivePath, formatBytes(res.FileSize))
+	fmt.Printf("Format  : XQR2 (v%d) | Mode: %s\n", res.Header.Ver, modeLabel(res.Header.ModeCode))
+	fmt.Printf("Security: PBKDF2-SHA512 (%d iter) | RS-ECC: %v | Zip: %v\n", res.Header.Iterations, res.Header.EccEnabled, res.Header.Compressed)
+	if res.RepairedBytes > 0 {
+		fmt.Printf("RS-ECC  : Healed %d corrupted byte(s)\n", res.RepairedBytes)
+	}
+	if !res.Unlocked {
+		fmt.Println("Manifest: Locked (pass -u or -i to inspect contents)")
+		return nil
+	}
+	fmt.Printf("Volume  : %s (%s)\n", res.VolumeKind, res.Meta.Mode)
+	if res.Meta.Mode == "single" && res.Meta.OrigSize != nil {
+		fmt.Printf("Content : %s (%s)\n", res.Meta.Name, formatBytes(*res.Meta.OrigSize))
+	} else if res.Meta.Count != nil && res.Meta.OrigTotalSize != nil {
+		fmt.Printf("Content : %d files (%s)\n", *res.Meta.Count, formatBytes(*res.Meta.OrigTotalSize))
+	}
+	if res.Signed {
+		fmt.Printf("Signer  : %s\n", res.SignerPub)
+	}
+	return nil
+}
+
+func cmdKey(rawArgs []string) error {
+	fs := flag.NewFlagSet("key", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var outPath string
+	fs.StringVar(&outPath, "o", "", "")
+	if err := fs.Parse(reorderFlags(rawArgs, map[string]bool{"-o": true})); err != nil {
+		return err
+	}
+	kind := "enc"
+	if fs.NArg() > 0 {
+		kind = strings.ToLower(fs.Arg(0))
+	}
+	var pub, priv, label string
+	var err error
+	switch kind {
+	case "enc", "x25519":
+		label = "X25519 Encryption"
+		pub, priv, err = xqr2.GenerateX25519Pair()
+	case "sign", "sig", "ed25519":
+		label = "Ed25519 Sender Signing"
+		pub, priv, err = xqr2.GenerateEd25519Pair()
+	default:
+		return errors.New("usage: xqr key [sign] [-o keyfile]")
+	}
+	if err != nil {
+		return err
+	}
+	if outPath != "" {
+		body := fmt.Sprintf("# %s key (XQR2)\n# public key: %s\n%s\n", label, pub, priv)
+		if err := os.WriteFile(outPath, []byte(body), 0600); err != nil {
+			return err
+		}
+		fmt.Printf("Saved %s key -> %s\nPublic key: %s\n", label, outPath, pub)
+		return nil
+	}
+	fmt.Printf("# %s key (XQR2)\nPublic: %s\nSecret: %s\n", label, pub, priv)
+	return nil
+}
