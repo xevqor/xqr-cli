@@ -2,7 +2,7 @@
 
 **Standalone, zero-dependency Go command-line vault engine wire-compatible with [xevqor.org/encrypt](https://xevqor.org/encrypt).**
 
-`xqr` seals, inspects, and unlocks `.xqr` (`XQR2` v0x02) Envelope-AEAD archives and legacy `XQR!` Stream-AEAD vaults directly from Linux, macOS, Windows, and Android (Termux) terminals using only the Go standard library—zero third-party dependencies, zero network sockets, and zero telemetry.
+`xqr` seals, inspects, and unlocks `.xqr` (`XQR2` v0x02) Envelope-AEAD archives directly from Linux, macOS, Windows, and Android (Termux) terminals using only the Go standard library—zero third-party dependencies, zero network sockets, and zero telemetry *(legacy `XQR!` v0x01 read support, `RE-KEY SLOTS`, and `O(1)` RAM browser viewing remain exclusive to [xevqor.org/encrypt](https://xevqor.org/encrypt))*.
 
 ---
 
@@ -11,9 +11,9 @@
 | Layer | Primitive & Parameters | Security Function |
 | :--- | :--- | :--- |
 | **Symmetric AEAD** | `AES-256-GCM` (10 MB / `10,485,760 B` chunks) | Authenticated encryption with 96-bit random IVs and AAD bound to volume kind, chunk index (`uint32LE`), and `isLast` flag. |
-| **Key Derivation** | `PBKDF2-HMAC-SHA512` (`1,200,000` / `3,000,000` `--max`) | Memory-clean passphrase stretching, optionally mixed with an arbitrary binary keyfile (`-k`) via `HMAC-SHA512`. |
+| **Key Derivation** | `PBKDF2-HMAC-SHA512` (`1,200,000` / `3,000,000` `--max`) | Passphrase stretching with best-effort buffer zeroization (subject to Go stdlib `pbkdf2.Key` string GC), optionally mixed with a keyfile (`-k`) via `HMAC-SHA512`. |
 | **Asymmetric & Hybrid** | `RFC 7748 X25519` + `HKDF-SHA512` (UKS-bound) | Multi-recipient sealing (1–4 `xqrpk1_*` slots) or `Hybrid` (`0x03`) binding passphrase + X25519 simultaneously. |
-| **Sealed Sender** | `RFC 8032 Ed25519` (`xqrsigpk1_*` / `xqrsigsk1_*`) | Authenticates the encrypted manifest inside the envelope without leaking sender identity; fail-closed verification via `-t`. |
+| **Sealed Sender** | `RFC 8032 Ed25519` (`xqrsigpk1_*` / `xqrsigsk1_*`) | Signs `prefix + 37 immutable header bytes + plaintext SHA-256` inside the encrypted manifest (survives web keyring re-keying); fail-closed via `-t`. |
 | **Bit-Rot Resilience** | `RS(255,48)` Header + 256-way `RS(255,223)` Stream | Enabled by default (`+14.3%` overhead); heals up to 103 header bytes and 16 corrupted bytes per 255-byte codeword. |
 | **Plausible Deniability** | Dual-Volume (`--hidden`) + Bucket Padding (`--pad`) | Embeds an independent hidden volume at a `1 MB` boundary inside a single uniform-entropy container. |
 
@@ -36,20 +36,21 @@ Download the static binary for your platform from [GitHub Releases (`v2.0.3`)](h
 
 ```bash
 # Android (Termux)
-curl -fLO [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-android-arm64](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-android-arm64) && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-linux-amd64](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-linux-amd64) && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-macos-arm64](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-macos-arm64) && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-windows-amd64.exe](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-windows-amd64.exe) -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
-git verify-tag v2.0.3
+echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.3
 ```
 
 ---
@@ -81,7 +82,8 @@ git verify-tag v2.0.3
 | `--hidden <path>` | Embed an independent hidden volume during `enc`, or unlock it during `dec` / `info`. |
 | `--pad <size>` | Pad output vault size to a uniform bucket (e.g., `10M`, `100M`, `500M`, `1G`). |
 | `--max` / `--max-size <n>` | Paranoid `3,000,000` KDF rounds (`--max`); abort decryption above uncompressed limit (`--max-size`). |
-| `--no-ecc` / `--no-zip` | Disable default `RS(255,223)` forward error correction or streaming `DEFLATE` compression. |
+| `-u` | Prompt for passphrase to unlock and inspect encrypted manifest metadata during `xqr info`. |
+| `--no-ecc` / `--no-zip` | Disable default `RS(255,48)`+`RS(255,223)` ECC or internal `DEFLATE-RAW` stream compression (not `.zip` bundling). |
 | `XQR_PASS`, `XQR_HIDDEN_PASS`, `XQR_SK` | Non-interactive environment credentials (prefer `-i my.key` over raw secret tokens in CLI flags). |
 
 ---
