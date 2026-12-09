@@ -1,24 +1,137 @@
-# xqr - XEVQOR XQR2 Vault CLI
+# xqr — XEVQOR XQR2 Vault CLI
 
-Standalone, zero-dependency Go CLI compatible with [xevqor.org/encrypt](https://xevqor.org/encrypt/).
+**Standalone, zero-dependency Go command-line vault engine wire-compatible with [xevqor.org/encrypt](https://xevqor.org/encrypt).**
 
-## Quick Start
+`xqr` seals, inspects, and unlocks `.xqr` (`XQR2` v0x02) Envelope-AEAD archives and legacy `XQR!` Stream-AEAD vaults directly from Linux, macOS, Windows, and Android (Termux) terminals using only the Go standard library—zero third-party dependencies, zero network sockets, and zero telemetry.
+
+---
+
+## Cryptographic Architecture
+
+| Layer | Primitive & Parameters | Security Function |
+| :--- | :--- | :--- |
+| **Symmetric AEAD** | `AES-256-GCM` (10 MB / `10,485,760 B` chunks) | Authenticated encryption with 96-bit random IVs and AAD bound to volume kind, chunk index (`uint32LE`), and `isLast` flag. |
+| **Key Derivation** | `PBKDF2-HMAC-SHA512` (`1,200,000` / `3,000,000` `--max`) | Memory-clean passphrase stretching, optionally mixed with an arbitrary binary keyfile (`-k`) via `HMAC-SHA512`. |
+| **Asymmetric & Hybrid** | `RFC 7748 X25519` + `HKDF-SHA512` (UKS-bound) | Multi-recipient sealing (1–4 `xqrpk1_*` slots) or `Hybrid` (`0x03`) binding passphrase + X25519 simultaneously. |
+| **Sealed Sender** | `RFC 8032 Ed25519` (`xqrsigpk1_*` / `xqrsigsk1_*`) | Authenticates the encrypted manifest inside the envelope without leaking sender identity; fail-closed verification via `-t`. |
+| **Bit-Rot Resilience** | `RS(255,48)` Header + 256-way `RS(255,223)` Stream | Enabled by default (`+14.3%` overhead); heals up to 103 header bytes and 16 corrupted bytes per 255-byte codeword. |
+| **Plausible Deniability** | Dual-Volume (`--hidden`) + Bucket Padding (`--pad`) | Embeds an independent hidden volume at a `1 MB` boundary inside a single uniform-entropy container. |
+
+---
+
+## Installation & Verification (`v2.0.3`)
+
+Download the static binary for your platform from [GitHub Releases (`v2.0.3`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.3) and verify its digest against `SHA256SUMS.txt`:
+
+| Platform | Binary Asset | SHA-256 Checksum (`v2.0.3`) |
+| :--- | :--- | :--- |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `4eb3f059ec548653df29b6eaaaf173274eea216218f96892b8a5267d581129ed` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `a56b1face7c3b070a54d74f42c2c1819c67237f7ee95820c6ae0f33cfa65a2ec` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `27133cf89c522e38d28db32995df13608bb0a58a1b7c5719815eabede8ef3637` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `b57ea10e1f1e03a11e2aa4f163ebcb3b2b76220c8447f8ccc88ce328310f2aff` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `48e3307246871bcb3d2587016de7e33a385d2f3475188b0956464ba035349241` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `91cc0832bdc0fb8a4a7015cf8cd7200a3996ff458b7cc9a3e513826eb7e55337` |
+
+### Quick Install & Provenance Verification
+
 ```bash
-xqr enc secret.pdf
-xqr dec xevqorvault123456.xqr
-xqr key -o my.key
-xqr key sign -o sig.key
-xqr enc decoy/ -r my.key -s sig.key --hidden secret/ --pad 10M -o vault.xqr
-xqr enc report.pdf -r my.key -p -o hybrid.xqr
-xqr dec vault.xqr -i my.key -t sig.key --hidden --max-size 500M
+# Android (Termux)
+curl -fLO [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-android-arm64](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-android-arm64) && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+
+# Linux (x86_64)
+curl -fLO [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-linux-amd64](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-linux-amd64) && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+
+# macOS (Apple Silicon)
+curl -fLO [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-macos-arm64](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-macos-arm64) && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+
+# Windows (PowerShell)
+curl.exe -fL [https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-windows-amd64.exe](https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-windows-amd64.exe) -o xqr.exe
+
+# Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
+sha256sum -c SHA256SUMS.txt
+git verify-tag v2.0.3
 ```
 
-## Security Hygiene & Environment
-- Prefer key files (-i my.key) over passing raw xqrsk1_* tokens on the CLI.
-- Environment variables: XQR_PASS, XQR_HIDDEN_PASS, and XQR_SK.
+---
 
-## Build & Verify
+## Command Reference & Flags
+
+### Subcommands & Auto-Shortcuts
+
+| Command | Aliases | Description |
+| :--- | :--- | :--- |
+| `xqr enc <file/folder...>` | `e`, `encrypt` | Encrypts files or recursive trees into `xevqorvault<100000..999999>.xqr` (or `-o <path>`). |
+| `xqr dec <vault.xqr>` | `d`, `decrypt` | Decrypts outer or `--hidden` volume, verifies Ed25519 signature (`-t`), repairs RS-ECC, and checks SHA-256. |
+| `xqr key [sign]` | `k`, `keygen` | Mints an `X25519` keypair (`xqrpk1_*`/`xqrsk1_*`) or `Ed25519` keypair (`xqrsigpk1_*`/`xqrsigsk1_*`) (`0600`). |
+| `xqr info <vault.xqr>` | `i`, `inspect` | Audits header CRC-32 / RS-ECC health, lock mode, KDF rounds, and (when unlocked) manifest & sender key. |
+| `xqr <file>` / `xqr <vault.xqr>` | Auto-Shortcut | Encrypts non-`.xqr` paths to a random vault name, or decrypts `.xqr` archives to `xevqor.<name>`. |
+
+### Common Flags & Environment Variables
+
+| Flag / Variable | Purpose & Behavior |
+| :--- | :--- |
+| `-o <path>` | Explicit output file or directory (omitting `-o` on `enc` emits CSPRNG `xevqorvault<6-digits>.xqr`). |
+| `-f`, `--force` | Allow overwriting an existing target or key file (never allows overwriting the active input archive). |
+| `-r <pub/file>` | Recipient `X25519` public key (`xqrpk1_*` string or key file path; repeatable up to 4 recipients). |
+| `-p`, `--pass` | Require passphrase (enables `Hybrid` mode `0x03` when combined with `-r`). |
+| `-i <priv/file>` | Your `X25519` private key (`xqrsk1_*` or key file path) for decryption. |
+| `-k <file>` | Optional binary keyfile mixed into key derivation via `HMAC-SHA512`. |
+| `-s <priv/file>` | Sign encrypted manifest with an `Ed25519` private key (`xqrsigsk1_*` or key file path). |
+| `-t <pub/file>` | Verify trusted `Ed25519` sender public key (`xqrsigpk1_*` or key file path; fail-closed). |
+| `--hidden <path>` | Embed an independent hidden volume during `enc`, or unlock it during `dec` / `info`. |
+| `--pad <size>` | Pad output vault size to a uniform bucket (e.g., `10M`, `100M`, `500M`, `1G`). |
+| `--max` / `--max-size <n>` | Paranoid `3,000,000` KDF rounds (`--max`); abort decryption above uncompressed limit (`--max-size`). |
+| `--no-ecc` / `--no-zip` | Disable default `RS(255,223)` forward error correction or streaming `DEFLATE` compression. |
+| `XQR_PASS`, `XQR_HIDDEN_PASS`, `XQR_SK` | Non-interactive environment credentials (prefer `-i my.key` over raw secret tokens in CLI flags). |
+
+---
+
+## Usage Examples
+
 ```bash
+# 1. Quick encrypt (emits random xevqorvault<6-digits>.xqr) & decrypt (emits xevqor.secret.pdf)
+xqr enc secret.pdf
+xqr dec xevqorvault482910.xqr
+
+# 2. Mint X25519 encryption keypair & Ed25519 Sealed Sender keypair (0600 permissions)
+xqr key -o my.key
+xqr key sign -o sig.key
+
+# 3. Hybrid X25519 + Passphrase + Ed25519 signature + Hidden Volume + 10 MB bucket padding
+xqr enc decoy/ -r my.key -p -s sig.key --hidden secret/ --pad 10M -o vault.xqr
+
+# 4. Unlock hidden volume with fail-closed trusted sender verification
+xqr dec vault.xqr -i my.key -t sig.key --hidden -o ./recovered
+
+# 5. Inspect archive header without keys, or unlock full manifest metadata
+xqr info vault.xqr
+xqr info vault.xqr -i my.key -t sig.key
+```
+
+---
+
+## XQR2 Wire Container Layout
+
+| Offset (Raw / RS-ECC) | Size (Raw / RS-ECC) | Structure & Cryptographic Binding |
+| :--- | :--- | :--- |
+| `0x00` / `0x00` | `48 B` / `255 B` | **Public Header:** `"XQR2"` magic, version `0x02`, `modeCode`, `kdfCode`, feature flags, `outerSalt` (16 B), `hiddenSalt` (16 B), `CRC-32`, and 4 B nonce (`RS(255,48)` when ECC is active). |
+| `0x30` / `0xFF` | `368 B` / `432 B` | **4-Slot Keyring:** Four fixed `92 B` slots (`32 B` ephemeral `pk_E` + `12 B` IV + `48 B` GCM-wrapped 32-byte FEK). Unused slots contain CSPRNG noise. |
+| `0x1A0` / `0x2AF` | `16,412 B` / `18,780 B` | **Encrypted Manifest:** `12 B` IV + `16,384 B` padded JSON metadata (filenames, sizes, SHA-256 digest, sealed Ed25519 signature) + `16 B` GCM tag. |
+| `0x41BC+` / `0x4C0B+` | `12 + c + 16 B` / chunk | **Payload Stream:** Sequential `10 MB` AES-256-GCM chunks (optionally `DEFLATE-RAW` compressed), interleaved with `RS(255,223)` when ECC is enabled. |
+| Next `1 MB` boundary | Aligned region | **Hidden Volume & Bucket Tail:** Optional hidden volume aligned at `1,048,576 B` boundaries, followed by CSPRNG bucket padding (`--pad`). |
+
+---
+
+## Security Hardening & Build from Source
+
+* **Atomic Staging & Rollback (`v2.0.3`):** Single-file and multi-file bundle extractions stream into temporary `.xqr-dec-*` files before atomic `os.Rename`, rolling back partial files and newly created directories on error or `SIGINT`/`SIGTERM`.
+* **Safe Terminal Echo Restoration:** Interactive passphrase prompts restore terminal echo atomically prior to temporary file cleanup when interrupted (`Ctrl-C`).
+* **Same-File & Path Traversal Defense:** `os.SameFile` guards prevent overwriting the source archive during `enc` or `dec` (including individual entries inside extracted bundles), while `SanitizeRelPath` blocks directory traversal.
+* **Decompression Bomb Ceiling (`--max-size`):** Enforces both manifest pre-checks and a live running byte counter during stream decompression.
+* **Trust-No-One Disclosure:** `xqr` contains zero recovery backdoors. Losing a passphrase, required keyfile (`-k`), or `my.key` private key renders the vault permanently unrecoverable.
+
+```bash
+go vet ./...
+go test -v ./...
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o xqr ./cmd/xqr
-sha256sum -c SHA256SUMS.txt
 ```
