@@ -99,11 +99,14 @@ func readSecretPrompt(label string, confirm bool) (string, error) {
 		return strings.TrimRight(line, "\r\n"), nil
 	}
 	readHidden := func(prompt string) (string, error) {
+		restoreTerm, ok := setTerminalEcho(os.Stdin, false)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "Warning: terminal echo could not be disabled")
+		}
 		fmt.Fprint(os.Stderr, prompt)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		defer signal.Stop(sigCh)
-		restoreTerm, ok := setTerminalEcho(os.Stdin, false)
 		restore := func() {
 			if ok {
 				restoreTerm()
@@ -115,6 +118,7 @@ func readSecretPrompt(label string, confirm bool) (string, error) {
 			select {
 			case <-sigCh:
 				restore()
+				xqr2.CleanupTempFiles()
 				os.Exit(130)
 			case <-done:
 			}

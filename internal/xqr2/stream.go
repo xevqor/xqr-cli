@@ -14,7 +14,42 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var (
+	activeTempMu    sync.Mutex
+	activeTempFiles = make(map[string]struct{})
+)
+
+func RegisterTempFile(path string) {
+	if path != "" {
+		activeTempMu.Lock()
+		activeTempFiles[path] = struct{}{}
+		activeTempMu.Unlock()
+	}
+}
+
+func UnregisterTempFile(path string) {
+	if path != "" {
+		activeTempMu.Lock()
+		delete(activeTempFiles, path)
+		activeTempMu.Unlock()
+	}
+}
+
+func CleanupTempFiles() {
+	activeTempMu.Lock()
+	var ps []string
+	for k := range activeTempFiles {
+		ps = append(ps, k)
+	}
+	activeTempFiles = make(map[string]struct{})
+	activeTempMu.Unlock()
+	for _, k := range ps {
+		_ = os.Remove(k)
+	}
+}
 
 type InputFile struct {
 	DiskPath string
@@ -53,15 +88,16 @@ type EncryptResult struct {
 }
 
 type DecryptOptions struct {
-	ArchivePath   string
-	OutputPath    string
-	Overwrite     bool
-	Password      string
-	KeyfilePath   string
-	PrivKeyStr    string
-	TrustedSigner string
-	ProbeHidden   bool
-	ProgressCb    func(stage string, done, total int64)
+	ArchivePath         string
+	OutputPath          string
+	Overwrite           bool
+	MaxUncompressedSize int64
+	Password            string
+	KeyfilePath         string
+	PrivKeyStr          string
+	TrustedSigner       string
+	ProbeHidden         bool
+	ProgressCb          func(stage string, done, total int64)
 }
 
 type DecryptResult struct {
@@ -668,6 +704,7 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		return nil, err
 	}
 	tmpPath := tmpFile.Name()
+	RegisterTempFile(tmpPath)
 	committed := false
 	defer func() {
 		if tmpFile != nil {
@@ -676,6 +713,7 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		if !committed {
 			_ = os.Remove(tmpPath)
 		}
+		UnregisterTempFile(tmpPath)
 	}()
 
 	vaultHasher := sha256.New()
@@ -1121,6 +1159,9 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		return nil, fmt.Errorf("unsupported volume mode: %s", uv.meta.Mode)
 	}
 
+	if opts.MaxUncompressedSize > 0 && expectedUncomp > opts.MaxUncompressedSize {
+		return nil, fmt.Errorf("uncompressed size (%d bytes) exceeds --max-size (%d bytes)", expectedUncomp, opts.MaxUncompressedSize)
+	}
 	expectedCipherPlain := uv.meta.StreamBytes()
 	pr, pw := io.Pipe()
 	decErrCh := make(chan error, 1)
@@ -1198,6 +1239,14 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		} else if stOut, err := os.Stat(targetPath); err == nil && stOut.IsDir() {
 			targetPath = filepath.Join(targetPath, "xevqor."+cleanName)
 		}
+		if filepath.Clean(targetPath) == filepath.Clean(opts.ArchivePath) {
+			_ = pr.Close()
+			return nil, fmt.Errorf("output %q cannot overwrite input archive", targetPath)
+		}
+		if tInfo, tErr := os.Stat(targetPath); tErr == nil && os.SameFile(st, tInfo) {
+			_ = pr.Close()
+			return nil, fmt.Errorf("output %q points to input archive", targetPath)
+		}
 		if !opts.Overwrite {
 			if _, err := os.Lstat(targetPath); err == nil {
 				_ = pr.Close()
@@ -1215,6 +1264,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			return nil, err
 		}
 		tmpOutPath := tmpOut.Name()
+		RegisterTempFile(tmpOutPath)
 		copyBuf := make([]byte, ChunkSize)
 		_, copyErr := io.CopyBuffer(tmpOut, teeStream, copyBuf)
 		Zeroize(copyBuf)
@@ -1225,25 +1275,31 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		_ = pr.Close()
 		if streamErr := <-decErrCh; streamErr != nil {
 			_ = os.Remove(tmpOutPath)
+			UnregisterTempFile(tmpOutPath)
 			return nil, streamErr
 		}
 		if copyErr != nil {
 			_ = os.Remove(tmpOutPath)
+			UnregisterTempFile(tmpOutPath)
 			return nil, copyErr
 		}
 		if bReader != nil && bReader.read != expectedUncomp {
 			_ = os.Remove(tmpOutPath)
+			UnregisterTempFile(tmpOutPath)
 			return nil, errors.New("decompressed stream size mismatch with manifest")
 		}
 		verifiedHex := hex.EncodeToString(decHasher.Sum(nil))
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
 			_ = os.Remove(tmpOutPath)
+			UnregisterTempFile(tmpOutPath)
 			return nil, errors.New("internal sha-256 parity mismatch")
 		}
 		if err := os.Rename(tmpOutPath, targetPath); err != nil {
 			_ = os.Remove(tmpOutPath)
+			UnregisterTempFile(tmpOutPath)
 			return nil, err
 		}
+		UnregisterTempFile(tmpOutPath)
 		writtenFiles = append(writtenFiles, targetPath)
 	} else {
 		if uv.meta.Count == nil {
@@ -1257,10 +1313,13 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		bundleOK := false
 		var createdDirs []string
 		defer func() {
-			if !bundleOK {
-				for _, wf := range writtenFiles {
+			for _, wf := range writtenFiles {
+				UnregisterTempFile(wf)
+				if !bundleOK {
 					_ = os.Remove(wf)
 				}
+			}
+			if !bundleOK {
 				for j := len(createdDirs) - 1; j >= 0; j-- {
 					_ = os.Remove(createdDirs[j])
 				}
@@ -1347,6 +1406,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				_ = pr.Close()
 				return nil, copyErr
 			}
+			RegisterTempFile(targetPath)
 			writtenFiles = append(writtenFiles, targetPath)
 		}
 		if _, err := io.Copy(io.Discard, teeStream); err != nil {

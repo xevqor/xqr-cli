@@ -8,13 +8,15 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.0.1 (XQR2)"
+const cliVersion = "xqr 2.0.2 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -31,6 +33,14 @@ func defaultVaultName() (string, error) {
 }
 
 func main() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		xqr2.CleanupTempFiles()
+		fmt.Fprintln(os.Stderr, "\nInterrupted; cleaned temporary files.")
+		os.Exit(130)
+	}()
 	args := os.Args[1:]
 	exe, _ := os.Executable()
 	exeInfo, exeErr := os.Stat(exe)
@@ -116,8 +126,12 @@ Common Flags:
   --hidden <path>    Embed hidden volume (enc) or unlock hidden volume (dec)
   --pad <size>       Pad vault size to bucket (e.g. 100M, 500M, 1G)
   --max              Paranoid KDF (3,000,000 PBKDF2 iterations)
+  --max-size <size>  Abort decrypt if uncompressed output exceeds limit
   --no-ecc           Disable Reed-Solomon ECC
   --no-zip           Disable DEFLATE compression
+
+Environment:
+  XQR_PASS, XQR_HIDDEN_PASS, XQR_SK (prefer -i my.key over CLI args)
 `)
 }
 
@@ -288,17 +302,18 @@ func cmdEnc(rawArgs []string) error {
 func cmdDec(rawArgs []string) error {
 	fs := flag.NewFlagSet("dec", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var outPath, idArg, keyfile, trustArg string
+	var outPath, idArg, keyfile, trustArg, maxSizeStr string
 	var probeHidden, force bool
 	fs.StringVar(&outPath, "o", "", "")
 	fs.StringVar(&idArg, "i", "", "")
 	fs.StringVar(&keyfile, "k", "", "")
 	fs.StringVar(&trustArg, "t", "", "")
+	fs.StringVar(&maxSizeStr, "max-size", "", "")
 	fs.BoolVar(&probeHidden, "hidden", false, "")
 	fs.BoolVar(&force, "f", false, "")
 	fs.BoolVar(&force, "force", false, "")
 
-	valFlags := map[string]bool{"-o": true, "-i": true, "-k": true, "-t": true}
+	valFlags := map[string]bool{"-o": true, "-i": true, "-k": true, "-t": true, "--max-size": true}
 	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
 		return err
 	}
@@ -364,15 +379,20 @@ func cmdDec(rawArgs []string) error {
 		}
 	}
 
+	maxBytes, err := parseByteSize(maxSizeStr)
+	if err != nil {
+		return err
+	}
 	res, err := xqr2.DecryptArchive(xqr2.DecryptOptions{
-		ArchivePath:   archivePath,
-		OutputPath:    outPath,
-		Overwrite:     force,
-		Password:      pass,
-		KeyfilePath:   keyfile,
-		PrivKeyStr:    privKey,
-		TrustedSigner: trustedPub,
-		ProbeHidden:   probeHidden,
+		ArchivePath:         archivePath,
+		OutputPath:          outPath,
+		Overwrite:           force,
+		MaxUncompressedSize: maxBytes,
+		Password:            pass,
+		KeyfilePath:         keyfile,
+		PrivKeyStr:          privKey,
+		TrustedSigner:       trustedPub,
+		ProbeHidden:         probeHidden,
 		ProgressCb: func(stage string, done, total int64) {
 			if total > 0 {
 				fmt.Fprintf(os.Stderr, "\r[%s] %d%% (%s / %s)   ", stage, (done*100)/total, formatBytes(done), formatBytes(total))

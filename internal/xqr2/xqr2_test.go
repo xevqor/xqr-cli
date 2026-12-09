@@ -181,3 +181,34 @@ func TestSameFileGuardAndBundleRollback(t *testing.T) {
 		t.Fatal("expected atomic rollback to remove partially extracted bundle directory")
 	}
 }
+
+func TestV202LimitsSameFileAndCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "big.txt")
+	_ = os.WriteFile(src, bytes.Repeat([]byte("A"), 4096), 0600)
+	vault := filepath.Join(tmp, "lim.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: src, RelPath: "big.txt"}},
+		OutputPath: vault, Compress: true, OuterPassword: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vault, OutputPath: filepath.Join(tmp, "no.txt"),
+		MaxUncompressedSize: 1024, Password: "pw",
+	}); err == nil {
+		t.Fatal("expected MaxUncompressedSize error")
+	}
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vault, OutputPath: vault, Overwrite: true, Password: "pw",
+	}); err == nil {
+		t.Fatal("expected same-file dec error")
+	}
+	ghost := filepath.Join(tmp, ".xqr-dec-ghost")
+	_ = os.WriteFile(ghost, []byte("x"), 0600)
+	RegisterTempFile(ghost)
+	CleanupTempFiles()
+	if _, err := os.Stat(ghost); !os.IsNotExist(err) {
+		t.Fatal("temp left")
+	}
+}
