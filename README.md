@@ -25,7 +25,7 @@ Download the static binary for your platform from [GitHub Releases (`v2.0.5`)](h
 
 | Platform | Binary Asset | SHA-256 Checksum (`v2.0.5`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `70c6ccb957be80816f39c1591ef79ca46e7448f8848bad7e84490ae26d2c5db5` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `61ce559dc7cc92a891ff5ae4460b9543ed771ef99c9527dc38a55f8505bfbe45` |
 | **Linux (x86_64)** | `xqr-linux-amd64` | `b02f3d51c197da419f24e49f215c8ae0cf2b5327401b2d1983f2eef4cfea5655` |
 | **Linux (ARM64)** | `xqr-linux-arm64` | `70c6ccb957be80816f39c1591ef79ca46e7448f8848bad7e84490ae26d2c5db5` |
 | **macOS (Apple Silicon)** | `xqr-macos-arm64` | `6bd4833f2acc7d923762075ef13ef0a91ca9f1033a1483528b14ceca7db9ba63` |
