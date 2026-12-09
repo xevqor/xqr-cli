@@ -19,38 +19,38 @@
 
 ---
 
-## Installation & Verification (`v2.0.3`)
+## Installation & Verification (`v2.0.5`)
 
-Download the static binary for your platform from [GitHub Releases (`v2.0.3`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.3) and verify its digest against `SHA256SUMS.txt`:
+Download the static binary for your platform from [GitHub Releases (`v2.0.5`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.5) and verify its digest against `SHA256SUMS.txt`:
 
-| Platform | Binary Asset | SHA-256 Checksum (`v2.0.3`) |
+| Platform | Binary Asset | SHA-256 Checksum (`v2.0.5`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `4eb3f059ec548653df29b6eaaaf173274eea216218f96892b8a5267d581129ed` |
-| **Linux (x86_64)** | `xqr-linux-amd64` | `a56b1face7c3b070a54d74f42c2c1819c67237f7ee95820c6ae0f33cfa65a2ec` |
-| **Linux (ARM64)** | `xqr-linux-arm64` | `27133cf89c522e38d28db32995df13608bb0a58a1b7c5719815eabede8ef3637` |
-| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `b57ea10e1f1e03a11e2aa4f163ebcb3b2b76220c8447f8ccc88ce328310f2aff` |
-| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `48e3307246871bcb3d2587016de7e33a385d2f3475188b0956464ba035349241` |
-| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `91cc0832bdc0fb8a4a7015cf8cd7200a3996ff458b7cc9a3e513826eb7e55337` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `70c6ccb957be80816f39c1591ef79ca46e7448f8848bad7e84490ae26d2c5db5` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `b02f3d51c197da419f24e49f215c8ae0cf2b5327401b2d1983f2eef4cfea5655` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `70c6ccb957be80816f39c1591ef79ca46e7448f8848bad7e84490ae26d2c5db5` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `6bd4833f2acc7d923762075ef13ef0a91ca9f1033a1483528b14ceca7db9ba63` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `86ebe790348dd8d99862fe77e364954818bc837c9806f84f6b937e855e6e9e71` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `7c3e5455c1df419e22fa4a31fbaef9c50701ab56fdebce46750499c2cac85d2a` |
 
 ### Quick Install & Provenance Verification
 
 ```bash
 # Android (Termux)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.5/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.5/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.5/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.3/xqr-windows-amd64.exe -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.5/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
 echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
-git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.3
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.5
 ```
 
 ---
@@ -126,7 +126,7 @@ xqr info vault.xqr -i my.key -t sig.key
 
 ## Security Hardening & Build from Source
 
-* **Atomic Staging & Rollback (`v2.0.3`):** Single-file and multi-file bundle extractions stream into temporary `.xqr-dec-*` files before atomic `os.Rename`, rolling back partial files and newly created directories on error or `SIGINT`/`SIGTERM`.
+* **Atomic Staging & Rollback (`v2.0.5`):** Single-file and multi-file bundle extractions stream into temporary `.xqr-dec-*` files before atomic `os.Rename`, rolling back partial files and newly created directories on error or `SIGINT`/`SIGTERM`.
 * **Safe Terminal Echo Restoration:** Interactive passphrase prompts restore terminal echo atomically prior to temporary file cleanup when interrupted (`Ctrl-C`).
 * **Same-File & Path Traversal Defense:** `os.SameFile` guards prevent overwriting the source archive during `enc` or `dec` (including individual entries inside extracted bundles), while `SanitizeRelPath` blocks directory traversal.
 * **Decompression Bomb Ceiling (`--max-size`):** Enforces both manifest pre-checks and a live running byte counter during stream decompression.
