@@ -1,0 +1,140 @@
+package xqr2
+
+import (
+	"bytes"
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
+	tmp := t.TempDir()
+	src1 := filepath.Join(tmp, "alpha.txt")
+	src2 := filepath.Join(tmp, "sub", "beta.bin")
+	hid1 := filepath.Join(tmp, "hidden_secret.txt")
+	kf := filepath.Join(tmp, "user.keyfile")
+	_ = os.MkdirAll(filepath.Dir(src2), 0700)
+
+	plain1 := bytes.Repeat([]byte("XEVQOR-XQR2-PARITY-TEST-"), 2048)
+	plain2 := make([]byte, 32768)
+	_, _ = rand.Read(plain2)
+	hidPlain := []byte("TOP-SECRET-HIDDEN-VOLUME-PAYLOAD")
+	kfBytes := make([]byte, 128)
+	_, _ = rand.Read(kfBytes)
+
+	_ = os.WriteFile(src1, plain1, 0600)
+	_ = os.WriteFile(src2, plain2, 0600)
+	_ = os.WriteFile(hid1, hidPlain, 0600)
+	_ = os.WriteFile(kf, kfBytes, 0600)
+
+	pubX, privX, err := GenerateX25519Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSig, privSig, err := GenerateEd25519Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPubSig, _, _ := GenerateEd25519Pair()
+
+	vault := filepath.Join(tmp, "dual.xqr")
+	encRes, err := EncryptArchive(EncryptOptions{
+		OuterFiles:     []InputFile{{DiskPath: src1, RelPath: "alpha.txt"}, {DiskPath: src2, RelPath: "sub/beta.bin"}},
+		HiddenFiles:    []InputFile{{DiskPath: hid1, RelPath: "hidden_secret.txt"}},
+		OutputPath:     vault,
+		KdfCode:        1,
+		Compress:       true,
+		EccEnabled:     true,
+		BucketSize:     2 * 1024 * 1024,
+		OuterPassword:  "outer-pass-2026",
+		HiddenPassword: "hidden-pass-2026",
+		KeyfilePath:    kf,
+		RecipientPubs:  []string{pubX},
+		SignerPrivKey:  privSig,
+	})
+	if err != nil {
+		t.Fatalf("encrypt failed: %v", err)
+	}
+	if encRes.VaultSize != 2*1024*1024 {
+		t.Fatalf("expected padded size 2MB, got %d", encRes.VaultSize)
+	}
+
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:    []InputFile{{DiskPath: src1, RelPath: "alpha.txt"}},
+		OutputPath:    vault,
+		OuterPassword: "x",
+	}); err == nil {
+		t.Fatal("expected clobber error when Overwrite=false")
+	}
+
+	badOut := filepath.Join(tmp, "bad_out")
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath:   vault,
+		OutputPath:    badOut,
+		Password:      "outer-pass-2026",
+		KeyfilePath:   kf,
+		PrivKeyStr:    privX,
+		TrustedSigner: otherPubSig,
+	}); err == nil {
+		t.Fatal("expected fail-closed error on wrong TrustedSigner")
+	}
+	if _, err := os.Stat(badOut); !os.IsNotExist(err) {
+		t.Fatal("untrusted payload must not be written to disk")
+	}
+
+	rawVault, _ := os.ReadFile(vault)
+	for i := 0; i < 20; i++ {
+		rawVault[10+i] ^= 0xFF
+		rawVault[400+i] ^= 0xAA
+	}
+	_ = os.WriteFile(vault, rawVault, 0600)
+
+	outerOut := filepath.Join(tmp, "outer_extracted")
+	decOuter, err := DecryptArchive(DecryptOptions{
+		ArchivePath:   vault,
+		OutputPath:    outerOut,
+		Password:      "outer-pass-2026",
+		KeyfilePath:   kf,
+		PrivKeyStr:    privX,
+		TrustedSigner: pubSig,
+	})
+	if err != nil {
+		t.Fatalf("outer decrypt with ECC heal failed: %v", err)
+	}
+	if decOuter.RepairedBytes == 0 || decOuter.VolumeKind != "OUTER" {
+		t.Fatalf("expected RS-ECC repair > 0, got %+v", decOuter)
+	}
+	got1, _ := os.ReadFile(filepath.Join(outerOut, "alpha.txt"))
+	if !bytes.Equal(got1, plain1) {
+		t.Fatal("outer file parity mismatch")
+	}
+
+	hidOut := filepath.Join(tmp, "hid_extracted")
+	_ = os.MkdirAll(hidOut, 0700)
+	decHid, err := DecryptArchive(DecryptOptions{
+		ArchivePath:   vault,
+		OutputPath:    hidOut,
+		Password:      "hidden-pass-2026",
+		KeyfilePath:   kf,
+		PrivKeyStr:    privX,
+		TrustedSigner: pubSig,
+		ProbeHidden:   true,
+	})
+	if err != nil {
+		t.Fatalf("hidden decrypt failed: %v", err)
+	}
+	if decHid.VolumeKind != "HIDDEN" {
+		t.Fatalf("expected HIDDEN volume, got %s", decHid.VolumeKind)
+	}
+	gotHid, _ := os.ReadFile(filepath.Join(hidOut, "xevqor.hidden_secret.txt"))
+	if !bytes.Equal(gotHid, hidPlain) {
+		t.Fatal("hidden file parity mismatch")
+	}
+
+	trunc := filepath.Join(tmp, "trunc.xqr")
+	_ = os.WriteFile(trunc, rawVault[:500], 0600)
+	if _, err := InspectArchive(trunc, "", "", "", "", false); err == nil {
+		t.Fatal("expected error on truncated archive")
+	}
+}

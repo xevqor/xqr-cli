@@ -98,7 +98,20 @@ func ParseHeader(hdr48 [48]byte) (*Header, error) {
 	return h, nil
 }
 
+func minEnvelopeSize(eccEnabled bool) int64 {
+	if eccEnabled {
+		return int64(255 + RsEncodedLen(V2KeyringLen) + RsEncodedLen(12+V2MetaCipherLen))
+	}
+	return int64(48 + V2KeyringLen + 12 + V2MetaCipherLen)
+}
+
 func ReadArchiveHeader(rs io.ReadSeeker, fileSize int64) (*Header, int64, error) {
+	if fileSize <= 0 {
+		return nil, 0, errors.New("empty .xqr archive (0 bytes)")
+	}
+	if fileSize < 48 {
+		return nil, 0, fmt.Errorf("truncated .xqr archive (%d bytes < 48-byte header)", fileSize)
+	}
 	if fileSize >= 255 {
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
 			return nil, 0, err
@@ -109,14 +122,14 @@ func ReadArchiveHeader(rs io.ReadSeeker, fileSize int64) (*Header, int64, error)
 				var hdr48 [48]byte
 				copy(hdr48[:], dec)
 				if h, err := ParseHeader(hdr48); err == nil && h.EccEnabled {
+					if fileSize < minEnvelopeSize(true) {
+						return nil, 0, errors.New("truncated rs-ecc .xqr envelope (missing keyring or metadata)")
+					}
 					h.RepairedHdr = rep
 					return h, 255, nil
 				}
 			}
 		}
-	}
-	if fileSize < 48 {
-		return nil, 0, errors.New("empty or truncated archive")
 	}
 	if _, err := rs.Seek(0, io.SeekStart); err != nil {
 		return nil, 0, err
@@ -133,7 +146,10 @@ func ReadArchiveHeader(rs io.ReadSeeker, fileSize int64) (*Header, int64, error)
 		return nil, 0, err
 	}
 	if h.EccEnabled {
-		return nil, 0, errors.New("truncated rs-ecc archive header")
+		return nil, 0, errors.New("truncated or unrecoverable rs-ecc .xqr header")
+	}
+	if fileSize < minEnvelopeSize(false) {
+		return nil, 0, errors.New("truncated .xqr envelope (missing keyring or metadata)")
 	}
 	return h, 48, nil
 }

@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
@@ -28,34 +28,64 @@ func (s *stringList) Set(v string) error {
 	return nil
 }
 
+func isValidKeyToken(tok, expectedPrefix string) bool {
+	if !strings.HasPrefix(tok, expectedPrefix) {
+		return false
+	}
+	switch expectedPrefix {
+	case "xqrpk1_":
+		_, _, err := xqr2.ParseX25519Pub(tok)
+		return err == nil
+	case "xqrsk1_":
+		_, _, err := xqr2.ParseX25519Priv(tok)
+		return err == nil
+	case "xqrsigpk1_", "xqrsigsk1_":
+		return len(tok) == len(expectedPrefix)+43
+	default:
+		return len(tok) > len(expectedPrefix)
+	}
+}
+
 func resolveKeyValue(val, expectedPrefix string) (string, error) {
 	clean := strings.TrimSpace(val)
 	if clean == "" {
 		return "", nil
 	}
-	if strings.HasPrefix(clean, expectedPrefix) {
+	if isValidKeyToken(clean, expectedPrefix) {
 		return clean, nil
+	}
+	if strings.HasPrefix(clean, expectedPrefix) {
+		return "", fmt.Errorf("malformed %s* key value", expectedPrefix)
 	}
 	raw, err := os.ReadFile(clean)
 	if err != nil {
 		return "", fmt.Errorf("cannot read key %q: %w", clean, err)
 	}
 	defer xqr2.Zeroize(raw)
+	allowComments := expectedPrefix == "xqrpk1_" || expectedPrefix == "xqrsigpk1_"
 	for _, line := range strings.Split(string(raw), "\n") {
 		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
+		if t == "" {
 			continue
 		}
-		if strings.HasPrefix(t, expectedPrefix) {
-			return t, nil
+		if strings.HasPrefix(t, "#") && !allowComments {
+			continue
 		}
-		for _, tok := range strings.Fields(t) {
-			if strings.HasPrefix(tok, expectedPrefix) {
+		if !allowComments {
+			if idx := strings.IndexByte(t, '#'); idx >= 0 {
+				t = strings.TrimSpace(t[:idx])
+			}
+		}
+		tokens := strings.FieldsFunc(t, func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune(`"'=:,;()[]{}<>`, r)
+		})
+		for _, tok := range tokens {
+			if isValidKeyToken(tok, expectedPrefix) {
 				return tok, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("no %s* key found in %s", expectedPrefix, clean)
+	return "", fmt.Errorf("no valid %s* key found in %s", expectedPrefix, clean)
 }
 
 func readSecretPrompt(label string, confirm bool) (string, error) {
@@ -73,14 +103,10 @@ func readSecretPrompt(label string, confirm bool) (string, error) {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		defer signal.Stop(sigCh)
-		cmdOff := exec.Command("stty", "-echo")
-		cmdOff.Stdin = os.Stdin
-		echoDisabled := cmdOff.Run() == nil
+		restoreTerm, ok := setTerminalEcho(os.Stdin, false)
 		restore := func() {
-			if echoDisabled {
-				cmdOn := exec.Command("stty", "echo")
-				cmdOn.Stdin = os.Stdin
-				_ = cmdOn.Run()
+			if ok {
+				restoreTerm()
 			}
 			fmt.Fprintln(os.Stderr)
 		}

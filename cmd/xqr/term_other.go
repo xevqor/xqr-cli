@@ -1,0 +1,9 @@
+//go:build !linux && !darwin
+
+package main
+
+import "os"
+
+func setTerminalEcho(_ *os.File, _ bool) (func(), bool) {
+	return func() {}, false
+}

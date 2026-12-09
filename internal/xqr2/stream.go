@@ -3,6 +3,7 @@ package xqr2
 import (
 	"bytes"
 	"compress/flate"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -25,6 +26,7 @@ type EncryptOptions struct {
 	OuterFiles     []InputFile
 	HiddenFiles    []InputFile
 	OutputPath     string
+	Overwrite      bool
 	TempDir        string
 	ModeCode       byte
 	HiddenModeCode byte
@@ -53,6 +55,7 @@ type EncryptResult struct {
 type DecryptOptions struct {
 	ArchivePath   string
 	OutputPath    string
+	Overwrite     bool
 	Password      string
 	KeyfilePath   string
 	PrivKeyStr    string
@@ -82,6 +85,30 @@ type InspectResult struct {
 	SignerPub     string
 	TrustedMatch  *bool
 	RepairedBytes int
+}
+
+type countingWriter struct {
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	return len(p), nil
+}
+
+type boundedReader struct {
+	r    io.Reader
+	max  int64
+	read int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if b.read > b.max {
+		return n, errors.New("decompressed stream exceeds declared manifest size")
+	}
+	return n, err
 }
 
 func SanitizeRelPath(raw string) string {
@@ -126,17 +153,12 @@ type volumeSource struct {
 	compAutoSkipped bool
 	totalPlainBytes int64
 	compMemBuf      []byte
-	compTempFile    string
 }
 
 func (vs *volumeSource) cleanup() {
 	if vs.compMemBuf != nil {
 		Zeroize(vs.compMemBuf)
 		vs.compMemBuf = nil
-	}
-	if vs.compTempFile != "" {
-		_ = os.Remove(vs.compTempFile)
-		vs.compTempFile = ""
 	}
 }
 
@@ -200,7 +222,7 @@ func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 	return nil
 }
 
-func prepareVolumeSource(files []InputFile, useComp bool, tempDir string) (*volumeSource, error) {
+func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error) {
 	if len(files) == 0 {
 		return nil, errors.New("no input files provided")
 	}
@@ -336,35 +358,19 @@ func prepareVolumeSource(files []InputFile, useComp bool, tempDir string) (*volu
 			vs.compMemBuf = cb.Bytes()
 			vs.totalPlainBytes = int64(len(vs.compMemBuf))
 		} else {
-			tf, err := os.CreateTemp(tempDir, ".xqr-comp-*.tmp")
+			var cw countingWriter
+			fw, err := flate.NewWriter(&cw, flate.DefaultCompression)
 			if err != nil {
-				return nil, err
-			}
-			vs.compTempFile = tf.Name()
-			fw, err := flate.NewWriter(tf, flate.DefaultCompression)
-			if err != nil {
-				tf.Close()
-				vs.cleanup()
 				return nil, err
 			}
 			if err := streamRawEntries(entries, fw); err != nil {
 				_ = fw.Close()
-				tf.Close()
-				vs.cleanup()
 				return nil, err
 			}
 			if err := fw.Close(); err != nil {
-				tf.Close()
-				vs.cleanup()
 				return nil, err
 			}
-			st, err := tf.Stat()
-			tf.Close()
-			if err != nil {
-				vs.cleanup()
-				return nil, err
-			}
-			vs.totalPlainBytes = st.Size()
+			vs.totalPlainBytes = cw.n
 		}
 	}
 
@@ -411,10 +417,24 @@ func prepareVolumeSource(files []InputFile, useComp bool, tempDir string) (*volu
 
 func (vs *volumeSource) openStream() (io.ReadCloser, error) {
 	if vs.effectiveComp {
-		if vs.compTempFile != "" {
-			return os.Open(vs.compTempFile)
+		if vs.compMemBuf != nil {
+			return io.NopCloser(bytes.NewReader(vs.compMemBuf)), nil
 		}
-		return io.NopCloser(bytes.NewReader(vs.compMemBuf)), nil
+		pr, pw := io.Pipe()
+		go func() {
+			fw, err := flate.NewWriter(pw, flate.DefaultCompression)
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+			if err := streamRawEntries(vs.entries, fw); err != nil {
+				_ = fw.Close()
+				_ = pw.CloseWithError(err)
+				return
+			}
+			_ = pw.CloseWithError(fw.Close())
+		}()
+		return pr, nil
 	}
 	pr, pw := io.Pipe()
 	go func() {
@@ -524,6 +544,11 @@ func writeRandomNoise(w io.Writer, count int64) error {
 }
 
 func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
+	if !opts.Overwrite {
+		if _, err := os.Lstat(opts.OutputPath); err == nil {
+			return nil, fmt.Errorf("output file %q already exists (use -f to overwrite)", opts.OutputPath)
+		}
+	}
 	decoy := len(opts.HiddenFiles) > 0
 	if opts.ModeCode == 0 {
 		if len(opts.RecipientPubs) > 0 && opts.OuterPassword != "" {
@@ -564,7 +589,7 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		return nil, err
 	}
 
-	outerSource, err := prepareVolumeSource(opts.OuterFiles, opts.Compress, opts.TempDir)
+	outerSource, err := prepareVolumeSource(opts.OuterFiles, opts.Compress)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +598,7 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 	actualComp := outerSource.effectiveComp
 	var hiddenSource *volumeSource
 	if decoy {
-		hiddenSource, err = prepareVolumeSource(opts.HiddenFiles, actualComp, opts.TempDir)
+		hiddenSource, err = prepareVolumeSource(opts.HiddenFiles, actualComp)
 		if err != nil {
 			return nil, err
 		}
@@ -608,23 +633,27 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 	defer Zeroize(outerMetaKey)
 	defer Zeroize(outerDataKey)
 
-	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0700); err != nil {
+	outDir := filepath.Dir(opts.OutputPath)
+	if err := os.MkdirAll(outDir, 0700); err != nil {
 		return nil, err
 	}
-	outFile, err := os.Create(opts.OutputPath)
+	tmpFile, err := os.CreateTemp(outDir, ".xqr-tmp-*")
 	if err != nil {
 		return nil, err
 	}
-	success := false
+	tmpPath := tmpFile.Name()
+	committed := false
 	defer func() {
-		outFile.Close()
-		if !success {
-			_ = os.Remove(opts.OutputPath)
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpPath)
 		}
 	}()
 
 	vaultHasher := sha256.New()
-	teeOut := io.MultiWriter(outFile, vaultHasher)
+	teeOut := io.MultiWriter(tmpFile, vaultHasher)
 	var totalWritten int64
 
 	hdrDisk := EncodeHeaderBlock(hdr48, opts.EccEnabled)
@@ -707,10 +736,23 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		totalWritten += extraTail
 	}
 
-	if err := outFile.Sync(); err != nil {
+	if err := tmpFile.Sync(); err != nil {
 		return nil, err
 	}
-	success = true
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		return nil, err
+	}
+	tmpFile = nil
+	if !opts.Overwrite {
+		if _, err := os.Lstat(opts.OutputPath); err == nil {
+			return nil, fmt.Errorf("output file %q already exists (use -f to overwrite)", opts.OutputPath)
+		}
+	}
+	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
+		return nil, err
+	}
+	committed = true
 
 	res := &EncryptResult{
 		OutputPath:      opts.OutputPath,
@@ -758,6 +800,31 @@ func readDiskBlockAt(f *os.File, fileSize, offset int64, expectedRawLen int, ecc
 		return nil, 0, err
 	}
 	return DecodeDiskBlock(raw, expectedRawLen, eccEnabled)
+}
+
+func unwrapX25519Slots(keyring368 []byte, privKey *ecdh.PrivateKey, pkR32, hybridPass []byte, volumePrefix string, hdr48 [48]byte) []byte {
+	for i := 0; i < V2SlotCount; i++ {
+		base := i * V2SlotLen
+		ephPub, err := ecdh.X25519().NewPublicKey(keyring368[base : base+32])
+		if err != nil {
+			continue
+		}
+		ss32, err := privKey.ECDH(ephPub)
+		if err != nil {
+			continue
+		}
+		kek, err := deriveX25519Kek(ss32, keyring368[base:base+32], pkR32, hybridPass)
+		Zeroize(ss32)
+		if err != nil {
+			continue
+		}
+		fek, err := gcmOpen(kek, keyring368[base+32:base+44], keyring368[base+44:base+92], MakeSlotAad(volumePrefix, i, hdr48))
+		Zeroize(kek)
+		if err == nil {
+			return fek
+		}
+	}
+	return nil
 }
 
 func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, privKeyStr, trustedSigner string, probeHidden bool) (*unlockedVolume, error) {
@@ -832,6 +899,20 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 	}
 
 	if probeHidden && (password != "" || strings.TrimSpace(privKeyStr) != "") {
+		var hidPassKek []byte
+		if password != "" {
+			hidPassKek, err = derivePassRaw(password, hdr.HiddenSalt[:], kfDigest, hdr.Iterations)
+			if err != nil {
+				return nil, err
+			}
+			defer Zeroize(hidPassKek)
+		}
+		var privKey *ecdh.PrivateKey
+		var pkR32 []byte
+		if hdr.ModeCode != 1 && strings.TrimSpace(privKeyStr) != "" {
+			privKey, pkR32, _ = ParseX25519Priv(privKeyStr)
+		}
+
 		maxPos := fileSize - (krDiskLen + metaDiskLen)
 		for pos := int64(HiddenAlign); pos <= maxPos; pos += HiddenAlign {
 			hKr, hRepKr, err := readDiskBlockAt(f, fileSize, pos, V2KeyringLen, hdr.EccEnabled)
@@ -839,11 +920,19 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 				continue
 			}
 			var hFek []byte
-			if hdr.ModeCode != 1 {
-				hFek, _ = UnwrapKeyring(hKr, hdr.ModeCode, hdr.HiddenSalt[:], hdr.Iterations, password, kfDigest, privKeyStr, "HID", hdr.Raw48)
+			if hdr.ModeCode != 1 && privKey != nil {
+				var hybridPass []byte
+				if hdr.ModeCode == 3 {
+					hybridPass = hidPassKek
+				}
+				if hdr.ModeCode != 3 || hybridPass != nil {
+					hFek = unwrapX25519Slots(hKr, privKey, pkR32, hybridPass, "HID", hdr.Raw48)
+				}
 			}
-			if hFek == nil && password != "" {
-				hFek, _ = UnwrapKeyring(hKr, 1, hdr.HiddenSalt[:], hdr.Iterations, password, kfDigest, "", "HID", hdr.Raw48)
+			if hFek == nil && hidPassKek != nil {
+				if fek, oErr := gcmOpen(hidPassKek, hKr[32:44], hKr[44:92], MakeSlotAad("HID", 0, hdr.Raw48)); oErr == nil {
+					hFek = fek
+				}
 			}
 			if hFek == nil {
 				continue
@@ -982,6 +1071,30 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 	}
 	defer uv.zeroize()
 
+	if wantSigner := strings.TrimSpace(opts.TrustedSigner); wantSigner != "" {
+		if !uv.signed {
+			return nil, errors.New("trusted signer (-t) required, but archive is unsigned")
+		}
+		if uv.trustedMatch == nil || !*uv.trustedMatch {
+			return nil, fmt.Errorf("trusted signer mismatch: signed by %s, expected %s", uv.signerPub, wantSigner)
+		}
+	}
+
+	var expectedUncomp int64
+	if uv.meta.Mode == "single" {
+		if uv.meta.OrigSize == nil || *uv.meta.OrigSize < 0 {
+			return nil, errors.New("corrupted single-file original size in manifest")
+		}
+		expectedUncomp = *uv.meta.OrigSize
+	} else if uv.meta.Mode == "bundle" {
+		if uv.meta.OrigTotalSize == nil || *uv.meta.OrigTotalSize < 0 {
+			return nil, errors.New("corrupted bundle original size in manifest")
+		}
+		expectedUncomp = *uv.meta.OrigTotalSize
+	} else {
+		return nil, fmt.Errorf("unsupported volume mode: %s", uv.meta.Mode)
+	}
+
 	expectedCipherPlain := uv.meta.StreamBytes()
 	pr, pw := io.Pipe()
 	decErrCh := make(chan error, 1)
@@ -1038,9 +1151,11 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 
 	var plainStream io.Reader = pr
 	var flateReader io.ReadCloser
+	var bReader *boundedReader
 	if uv.compressed {
 		flateReader = flate.NewReader(pr)
-		plainStream = flateReader
+		bReader = &boundedReader{r: flateReader, max: expectedUncomp}
+		plainStream = bReader
 	}
 
 	decHasher := sha256.New()
@@ -1052,41 +1167,59 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		targetPath := opts.OutputPath
 		if targetPath == "" {
 			targetPath = "xevqor." + cleanName
+		} else if strings.HasSuffix(targetPath, "/") || strings.HasSuffix(targetPath, string(os.PathSeparator)) {
+			targetPath = filepath.Join(targetPath, "xevqor."+cleanName)
 		} else if stOut, err := os.Stat(targetPath); err == nil && stOut.IsDir() {
 			targetPath = filepath.Join(targetPath, "xevqor."+cleanName)
 		}
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+		if !opts.Overwrite {
+			if _, err := os.Lstat(targetPath); err == nil {
+				_ = pr.Close()
+				return nil, fmt.Errorf("output file %q already exists (use -f to overwrite)", targetPath)
+			}
+		}
+		outDir := filepath.Dir(targetPath)
+		if err := os.MkdirAll(outDir, 0700); err != nil {
 			_ = pr.Close()
 			return nil, err
 		}
-		outF, err := os.Create(targetPath)
+		tmpOut, err := os.CreateTemp(outDir, ".xqr-dec-*")
 		if err != nil {
 			_ = pr.Close()
 			return nil, err
 		}
+		tmpOutPath := tmpOut.Name()
 		copyBuf := make([]byte, ChunkSize)
-		_, copyErr := io.CopyBuffer(outF, teeStream, copyBuf)
+		_, copyErr := io.CopyBuffer(tmpOut, teeStream, copyBuf)
 		Zeroize(copyBuf)
-		_ = outF.Close()
+		_ = tmpOut.Close()
 		if flateReader != nil {
 			_ = flateReader.Close()
 		}
 		_ = pr.Close()
 		if streamErr := <-decErrCh; streamErr != nil {
-			_ = os.Remove(targetPath)
+			_ = os.Remove(tmpOutPath)
 			return nil, streamErr
 		}
 		if copyErr != nil {
-			_ = os.Remove(targetPath)
+			_ = os.Remove(tmpOutPath)
 			return nil, copyErr
+		}
+		if bReader != nil && bReader.read != expectedUncomp {
+			_ = os.Remove(tmpOutPath)
+			return nil, errors.New("decompressed stream size mismatch with manifest")
 		}
 		verifiedHex := hex.EncodeToString(decHasher.Sum(nil))
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
-			_ = os.Remove(targetPath)
+			_ = os.Remove(tmpOutPath)
 			return nil, errors.New("internal sha-256 parity mismatch")
 		}
+		if err := os.Rename(tmpOutPath, targetPath); err != nil {
+			_ = os.Remove(tmpOutPath)
+			return nil, err
+		}
 		writtenFiles = append(writtenFiles, targetPath)
-	} else if uv.meta.Mode == "bundle" {
+	} else {
 		if uv.meta.Count == nil {
 			_ = pr.Close()
 			return nil, errors.New("corrupted bundle count")
@@ -1135,6 +1268,12 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				_ = pr.Close()
 				return nil, errors.New("blocked unsafe bundle path")
 			}
+			if !opts.Overwrite {
+				if _, err := os.Lstat(targetPath); err == nil {
+					_ = pr.Close()
+					return nil, fmt.Errorf("output file %q already exists (use -f to overwrite)", targetPath)
+				}
+			}
 			if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
 				_ = pr.Close()
 				return nil, err
@@ -1152,7 +1291,10 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			}
 			writtenFiles = append(writtenFiles, targetPath)
 		}
-		_, _ = io.Copy(io.Discard, teeStream)
+		if _, err := io.Copy(io.Discard, teeStream); err != nil {
+			_ = pr.Close()
+			return nil, err
+		}
 		if flateReader != nil {
 			_ = flateReader.Close()
 		}
@@ -1160,13 +1302,13 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		if streamErr := <-decErrCh; streamErr != nil {
 			return nil, streamErr
 		}
+		if bReader != nil && bReader.read != expectedUncomp {
+			return nil, errors.New("decompressed bundle size mismatch with manifest")
+		}
 		verifiedHex := hex.EncodeToString(decHasher.Sum(nil))
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
 			return nil, errors.New("internal bundle sha-256 parity mismatch")
 		}
-	} else {
-		_ = pr.Close()
-		return nil, fmt.Errorf("unsupported volume mode: %s", uv.meta.Mode)
 	}
 
 	return &DecryptResult{

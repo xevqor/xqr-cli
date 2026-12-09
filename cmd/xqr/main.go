@@ -14,7 +14,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.0.0 (XQR2)"
+const cliVersion = "xqr 2.0.1 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -106,11 +106,12 @@ Shortcut:
 
 Common Flags:
   -o <path>          Output file or folder
+  -f, --force        Overwrite existing output file or key file
   -r <pub/file>      Recipient X25519 public key (repeatable, max 4)
   -i <priv/file>     Your X25519 private key (for decrypt)
   -k <file>          Optional keyfile (HMAC-SHA512)
   -s <priv/file>     Sign vault with Ed25519 sender key
-  -t <pub/file>      Verify trusted sender Ed25519 public key
+  -t <pub/file>      Verify trusted sender Ed25519 public key (fail-closed)
   --hidden <path>    Embed hidden volume (enc) or unlock hidden volume (dec)
   --pad <size>       Pad vault size to bucket (e.g. 100M, 500M, 1G)
   --max              Paranoid KDF (3,000,000 PBKDF2 iterations)
@@ -137,7 +138,7 @@ func cmdEnc(rawArgs []string) error {
 	fs.SetOutput(io.Discard)
 	var outPath, keyfile, signArg, padStr string
 	var recips, hiddenPaths stringList
-	var maxKdf, noEcc, noZip bool
+	var maxKdf, noEcc, noZip, force bool
 	fs.StringVar(&outPath, "o", "", "")
 	fs.Var(&recips, "r", "")
 	fs.StringVar(&keyfile, "k", "", "")
@@ -147,6 +148,8 @@ func cmdEnc(rawArgs []string) error {
 	fs.BoolVar(&maxKdf, "max", false, "")
 	fs.BoolVar(&noEcc, "no-ecc", false, "")
 	fs.BoolVar(&noZip, "no-zip", false, "")
+	fs.BoolVar(&force, "f", false, "")
+	fs.BoolVar(&force, "force", false, "")
 
 	valFlags := map[string]bool{"-o": true, "-r": true, "-k": true, "-s": true, "--hidden": true, "--pad": true}
 	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
@@ -155,6 +158,11 @@ func cmdEnc(rawArgs []string) error {
 	targets := fs.Args()
 	if len(targets) == 0 {
 		return errors.New("specify at least one file or folder to encrypt")
+	}
+	if outPath != "" && !force {
+		if _, err := os.Lstat(outPath); err == nil {
+			return fmt.Errorf("output file %q already exists (use -f to overwrite)", outPath)
+		}
 	}
 	outerFiles, err := collectInputFiles(targets)
 	if err != nil {
@@ -187,7 +195,6 @@ func cmdEnc(rawArgs []string) error {
 		}
 	}
 	if outPath == "" {
-		var err error
 		outPath, err = defaultVaultName()
 		if err != nil {
 			return err
@@ -226,6 +233,7 @@ func cmdEnc(rawArgs []string) error {
 		OuterFiles:     outerFiles,
 		HiddenFiles:    hiddenFiles,
 		OutputPath:     outPath,
+		Overwrite:      force,
 		ModeCode:       0,
 		KdfCode:        kdfCode,
 		Compress:       !noZip,
@@ -258,12 +266,14 @@ func cmdDec(rawArgs []string) error {
 	fs := flag.NewFlagSet("dec", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var outPath, idArg, keyfile, trustArg string
-	var probeHidden bool
+	var probeHidden, force bool
 	fs.StringVar(&outPath, "o", "", "")
 	fs.StringVar(&idArg, "i", "", "")
 	fs.StringVar(&keyfile, "k", "", "")
 	fs.StringVar(&trustArg, "t", "", "")
 	fs.BoolVar(&probeHidden, "hidden", false, "")
+	fs.BoolVar(&force, "f", false, "")
+	fs.BoolVar(&force, "force", false, "")
 
 	valFlags := map[string]bool{"-o": true, "-i": true, "-k": true, "-t": true}
 	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
@@ -334,6 +344,7 @@ func cmdDec(rawArgs []string) error {
 	res, err := xqr2.DecryptArchive(xqr2.DecryptOptions{
 		ArchivePath:   archivePath,
 		OutputPath:    outPath,
+		Overwrite:     force,
 		Password:      pass,
 		KeyfilePath:   keyfile,
 		PrivKeyStr:    privKey,
@@ -355,12 +366,8 @@ func cmdDec(rawArgs []string) error {
 	}
 	if res.Signed {
 		status := "Signed by " + res.SignerPub
-		if res.TrustedMatch != nil {
-			if *res.TrustedMatch {
-				status += " [TRUSTED MATCH]"
-			} else {
-				status += " [WARNING: DOES NOT MATCH -t]"
-			}
+		if res.TrustedMatch != nil && *res.TrustedMatch {
+			status += " [TRUSTED MATCH]"
 		}
 		fmt.Println(status)
 	}
@@ -437,6 +444,15 @@ func cmdInfo(rawArgs []string) error {
 	if res.Signed {
 		fmt.Printf("Signer  : %s\n", res.SignerPub)
 	}
+	if trustedPub != "" {
+		if !res.Signed {
+			return errors.New("trusted signer (-t) required, but archive is unsigned")
+		}
+		if res.TrustedMatch == nil || !*res.TrustedMatch {
+			return fmt.Errorf("trusted signer mismatch: signed by %s, expected %s", res.SignerPub, trustedPub)
+		}
+		fmt.Println("Trusted : VERIFIED MATCH (-t)")
+	}
 	return nil
 }
 
@@ -444,7 +460,10 @@ func cmdKey(rawArgs []string) error {
 	fs := flag.NewFlagSet("key", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var outPath string
+	var force bool
 	fs.StringVar(&outPath, "o", "", "")
+	fs.BoolVar(&force, "f", false, "")
+	fs.BoolVar(&force, "force", false, "")
 	if err := fs.Parse(reorderFlags(rawArgs, map[string]bool{"-o": true})); err != nil {
 		return err
 	}
@@ -462,14 +481,34 @@ func cmdKey(rawArgs []string) error {
 		label = "Ed25519 Sender Signing"
 		pub, priv, err = xqr2.GenerateEd25519Pair()
 	default:
-		return errors.New("usage: xqr key [sign] [-o keyfile]")
+		return errors.New("usage: xqr key [sign] [-o keyfile] [-f]")
 	}
 	if err != nil {
 		return err
 	}
 	if outPath != "" {
-		body := fmt.Sprintf("# %s key (XQR2)\n# public key: %s\n%s\n", label, pub, priv)
-		if err := os.WriteFile(outPath, []byte(body), 0600); err != nil {
+		flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+		if force {
+			flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+		}
+		kf, err := os.OpenFile(outPath, flags, 0600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("key file %q already exists (refusing to overwrite; pass -f to force)", outPath)
+			}
+			return err
+		}
+		body := []byte(fmt.Sprintf("# %s key (XQR2)\n# public key: %s\n%s\n", label, pub, priv))
+		defer xqr2.Zeroize(body)
+		if _, err := kf.Write(body); err != nil {
+			_ = kf.Close()
+			return err
+		}
+		if err := kf.Sync(); err != nil {
+			_ = kf.Close()
+			return err
+		}
+		if err := kf.Close(); err != nil {
 			return err
 		}
 		fmt.Printf("Saved %s key -> %s\nPublic key: %s\n", label, outPath, pub)
