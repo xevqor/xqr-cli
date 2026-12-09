@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.0.3 (XQR2)"
+const cliVersion = "xqr 2.0.5 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -121,6 +121,7 @@ Common Flags:
   -r <pub/file>      Recipient X25519 public key (repeatable, max 4)
   -p, --pass         Require passphrase (enables Hybrid mode with -r)
   -i <priv/file>     Your X25519 private key (for decrypt)
+  -u                 Unlock and inspect encrypted manifest in xqr info
   -k <file>          Optional keyfile (HMAC-SHA512)
   -s <priv/file>     Sign vault with Ed25519 sender key
   -t <pub/file>      Verify trusted sender Ed25519 public key (fail-closed)
@@ -486,7 +487,11 @@ func cmdInfo(rawArgs []string) error {
 		fmt.Printf("Content : %d files (%s)\n", *res.Meta.Count, formatBytes(*res.Meta.OrigTotalSize))
 	}
 	if res.Signed {
-		fmt.Printf("Signer  : %s\n", res.SignerPub)
+		if trustedPub == "" {
+			fmt.Printf("Signer  : %s (unpinned; pass -t to verify trusted key)\n", res.SignerPub)
+		} else {
+			fmt.Printf("Signer  : %s\n", res.SignerPub)
+		}
 	}
 	if trustedPub != "" {
 		if !res.Signed {

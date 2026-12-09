@@ -1432,13 +1432,19 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			tmpPath := tmpF.Name()
 			RegisterTempFile(tmpPath)
 			lw := &limitedWriter{w: tmpF, written: totalBundleWritten, max: opts.MaxUncompressedSize}
-			_, copyErr := io.CopyBuffer(lw, io.LimitReader(teeStream, int64(fSize)), copyBuf)
+			nCopied, copyErr := io.CopyBuffer(lw, io.LimitReader(teeStream, int64(fSize)), copyBuf)
 			_ = tmpF.Close()
 			if copyErr != nil {
 				_ = os.Remove(tmpPath)
 				UnregisterTempFile(tmpPath)
 				_ = pr.Close()
 				return nil, copyErr
+			}
+			if uint64(nCopied) != fSize {
+				_ = os.Remove(tmpPath)
+				UnregisterTempFile(tmpPath)
+				_ = pr.Close()
+				return nil, fmt.Errorf("truncated bundle entry %q (expected %d bytes, got %d)", relPath, fSize, nCopied)
 			}
 			totalBundleWritten = lw.written
 			staged = append(staged, stagedBundleFile{tmp: tmpPath, dst: targetPath})
