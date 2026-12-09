@@ -172,9 +172,11 @@ func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 			return err
 		}
 		defer f.Close()
+		var readBytes int64
 		for {
 			n, rErr := io.ReadFull(f, buf)
 			if n > 0 {
+				readBytes += int64(n)
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
 					return wErr
 				}
@@ -185,6 +187,9 @@ func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 			if rErr != nil {
 				return rErr
 			}
+		}
+		if readBytes != entries[0].size {
+			return fmt.Errorf("input file %q changed size during encryption (expected %d, got %d)", entries[0].relPath, entries[0].size, readBytes)
 		}
 		return nil
 	}
@@ -201,9 +206,11 @@ func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 		if err != nil {
 			return err
 		}
+		var readBytes int64
 		for {
 			n, rErr := io.ReadFull(f, buf)
 			if n > 0 {
+				readBytes += int64(n)
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
 					f.Close()
 					return wErr
@@ -218,6 +225,9 @@ func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 			}
 		}
 		f.Close()
+		if readBytes != e.size {
+			return fmt.Errorf("input file %q changed size during encryption (expected %d, got %d)", e.relPath, e.size, readBytes)
+		}
 	}
 	return nil
 }
@@ -517,6 +527,9 @@ func encryptVolumeStream(vs *volumeSource, metaKey, dataKey []byte, metaAad, chu
 			break
 		}
 	}
+	if processed != vs.totalPlainBytes {
+		return written, fmt.Errorf("encrypted stream truncated (expected %d bytes, processed %d)", vs.totalPlainBytes, processed)
+	}
 	return written, nil
 }
 
@@ -544,6 +557,19 @@ func writeRandomNoise(w io.Writer, count int64) error {
 }
 
 func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
+	outClean := filepath.Clean(opts.OutputPath)
+	outInfo, outErr := os.Stat(outClean)
+	for _, inf := range append(append([]InputFile{}, opts.OuterFiles...), opts.HiddenFiles...) {
+		inClean := filepath.Clean(inf.DiskPath)
+		if outClean == inClean {
+			return nil, fmt.Errorf("output path %q cannot overwrite input file %q", opts.OutputPath, inf.DiskPath)
+		}
+		if outErr == nil {
+			if inInfo, inErr := os.Stat(inClean); inErr == nil && os.SameFile(outInfo, inInfo) {
+				return nil, fmt.Errorf("output path %q points to input file %q", opts.OutputPath, inf.DiskPath)
+			}
+		}
+	}
 	if !opts.Overwrite {
 		if _, err := os.Lstat(opts.OutputPath); err == nil {
 			return nil, fmt.Errorf("output file %q already exists (use -f to overwrite)", opts.OutputPath)
@@ -1228,7 +1254,38 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		if outDir == "" {
 			outDir = "xevqor.bundle.extracted"
 		}
-		if err := os.MkdirAll(outDir, 0700); err != nil {
+		bundleOK := false
+		var createdDirs []string
+		defer func() {
+			if !bundleOK {
+				for _, wf := range writtenFiles {
+					_ = os.Remove(wf)
+				}
+				for j := len(createdDirs) - 1; j >= 0; j-- {
+					_ = os.Remove(createdDirs[j])
+				}
+			}
+		}()
+		ensureDir := func(dir string) error {
+			var missing []string
+			for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
+				if _, err := os.Stat(cur); err == nil {
+					break
+				}
+				missing = append(missing, cur)
+				if filepath.Dir(cur) == cur {
+					break
+				}
+			}
+			for j := len(missing) - 1; j >= 0; j-- {
+				if err := os.Mkdir(missing[j], 0700); err != nil && !errors.Is(err, os.ErrExist) {
+					return err
+				}
+				createdDirs = append(createdDirs, missing[j])
+			}
+			return nil
+		}
+		if err := ensureDir(outDir); err != nil {
 			_ = pr.Close()
 			return nil, err
 		}
@@ -1274,7 +1331,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 					return nil, fmt.Errorf("output file %q already exists (use -f to overwrite)", targetPath)
 				}
 			}
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+			if err := ensureDir(filepath.Dir(targetPath)); err != nil {
 				_ = pr.Close()
 				return nil, err
 			}
@@ -1286,6 +1343,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			_, copyErr := io.CopyBuffer(outF, io.LimitReader(teeStream, int64(fSize)), copyBuf)
 			_ = outF.Close()
 			if copyErr != nil {
+				_ = os.Remove(targetPath)
 				_ = pr.Close()
 				return nil, copyErr
 			}
@@ -1309,6 +1367,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
 			return nil, errors.New("internal bundle sha-256 parity mismatch")
 		}
+		bundleOK = true
 	}
 
 	return &DecryptResult{

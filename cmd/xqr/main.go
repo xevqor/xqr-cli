@@ -108,6 +108,7 @@ Common Flags:
   -o <path>          Output file or folder
   -f, --force        Overwrite existing output file or key file
   -r <pub/file>      Recipient X25519 public key (repeatable, max 4)
+  -p, --pass         Require passphrase (enables Hybrid mode with -r)
   -i <priv/file>     Your X25519 private key (for decrypt)
   -k <file>          Optional keyfile (HMAC-SHA512)
   -s <priv/file>     Sign vault with Ed25519 sender key
@@ -138,7 +139,7 @@ func cmdEnc(rawArgs []string) error {
 	fs.SetOutput(io.Discard)
 	var outPath, keyfile, signArg, padStr string
 	var recips, hiddenPaths stringList
-	var maxKdf, noEcc, noZip, force bool
+	var maxKdf, noEcc, noZip, force, usePass bool
 	fs.StringVar(&outPath, "o", "", "")
 	fs.Var(&recips, "r", "")
 	fs.StringVar(&keyfile, "k", "", "")
@@ -150,6 +151,8 @@ func cmdEnc(rawArgs []string) error {
 	fs.BoolVar(&noZip, "no-zip", false, "")
 	fs.BoolVar(&force, "f", false, "")
 	fs.BoolVar(&force, "force", false, "")
+	fs.BoolVar(&usePass, "p", false, "")
+	fs.BoolVar(&usePass, "pass", false, "")
 
 	valFlags := map[string]bool{"-o": true, "-r": true, "-k": true, "-s": true, "--hidden": true, "--pad": true}
 	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
@@ -159,9 +162,24 @@ func cmdEnc(rawArgs []string) error {
 	if len(targets) == 0 {
 		return errors.New("specify at least one file or folder to encrypt")
 	}
-	if outPath != "" && !force {
-		if _, err := os.Lstat(outPath); err == nil {
-			return fmt.Errorf("output file %q already exists (use -f to overwrite)", outPath)
+	if outPath != "" {
+		outClean := filepath.Clean(outPath)
+		outInfo, outErr := os.Stat(outClean)
+		for _, t := range append(append([]string{}, targets...), hiddenPaths...) {
+			tClean := filepath.Clean(t)
+			if outClean == tClean {
+				return fmt.Errorf("output path %q cannot be the same as input %q", outPath, t)
+			}
+			if outErr == nil {
+				if tInfo, tErr := os.Stat(tClean); tErr == nil && os.SameFile(outInfo, tInfo) {
+					return fmt.Errorf("output path %q points to the same file as input %q", outPath, t)
+				}
+			}
+		}
+		if !force {
+			if _, err := os.Lstat(outPath); err == nil {
+				return fmt.Errorf("output file %q already exists (use -f to overwrite)", outPath)
+			}
 		}
 	}
 	outerFiles, err := collectInputFiles(targets)
@@ -200,15 +218,20 @@ func cmdEnc(rawArgs []string) error {
 			return err
 		}
 	}
-	outerPass := os.Getenv("XQR_PASS")
-	if outerPass == "" && len(resolvedRecips) == 0 {
-		outerPass, err = readSecretPrompt("Password", true)
-		if err != nil {
-			return err
-		}
+	var outerPass string
+	if len(resolvedRecips) == 0 || usePass {
+		outerPass = os.Getenv("XQR_PASS")
 		if outerPass == "" {
-			return errors.New("password cannot be empty without recipient (-r)")
+			outerPass, err = readSecretPrompt("Password", true)
+			if err != nil {
+				return err
+			}
+			if outerPass == "" {
+				return errors.New("password cannot be empty")
+			}
 		}
+	} else if os.Getenv("XQR_PASS") != "" {
+		fmt.Fprintln(os.Stderr, "Note: ignoring XQR_PASS in X25519 mode (pass -p for Hybrid mode)")
 	}
 	hiddenPass := os.Getenv("XQR_HIDDEN_PASS")
 	if len(hiddenFiles) > 0 {

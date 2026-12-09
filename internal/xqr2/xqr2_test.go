@@ -138,3 +138,46 @@ func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
 		t.Fatal("expected error on truncated archive")
 	}
 }
+
+func TestSameFileGuardAndBundleRollback(t *testing.T) {
+	tmp := t.TempDir()
+	f1 := filepath.Join(tmp, "one.txt")
+	f2 := filepath.Join(tmp, "two.txt")
+	_ = os.WriteFile(f1, []byte("file-one-payload"), 0600)
+	_ = os.WriteFile(f2, []byte("file-two-payload"), 0600)
+
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:    []InputFile{{DiskPath: f1, RelPath: "one.txt"}},
+		OutputPath:    f1,
+		Overwrite:     true,
+		OuterPassword: "pw",
+	}); err == nil {
+		t.Fatal("expected same-file rejection even when Overwrite=true")
+	}
+
+	vault := filepath.Join(tmp, "bundle.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:    []InputFile{{DiskPath: f1, RelPath: "one.txt"}, {DiskPath: f2, RelPath: "two.txt"}},
+		OutputPath:    vault,
+		EccEnabled:    false,
+		OuterPassword: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := os.ReadFile(vault)
+	raw[len(raw)-5] ^= 0xFF
+	_ = os.WriteFile(vault, raw, 0600)
+
+	rbOut := filepath.Join(tmp, "rollback_dir")
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vault,
+		OutputPath:  rbOut,
+		Password:    "pw",
+	}); err == nil {
+		t.Fatal("expected bundle decryption failure on corrupted tail")
+	}
+	if _, err := os.Stat(rbOut); !os.IsNotExist(err) {
+		t.Fatal("expected atomic rollback to remove partially extracted bundle directory")
+	}
+}
