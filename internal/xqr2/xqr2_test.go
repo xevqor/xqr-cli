@@ -212,3 +212,31 @@ func TestV202LimitsSameFileAndCleanup(t *testing.T) {
 		t.Fatal("temp left")
 	}
 }
+
+func TestV203BundleSameFileAndAtomicTemp(t *testing.T) {
+	tmp := t.TempDir()
+	a := filepath.Join(tmp, "a.txt")
+	b := filepath.Join(tmp, "b.txt")
+	_ = os.WriteFile(a, []byte("alpha"), 0600)
+	_ = os.WriteFile(b, []byte("bravo"), 0600)
+
+	dirOut := filepath.Join(tmp, "out")
+	_ = os.MkdirAll(dirOut, 0700)
+	vault := filepath.Join(dirOut, "a.txt")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: a, RelPath: "a.txt"}, {DiskPath: b, RelPath: "b.txt"}},
+		OutputPath: vault, OuterPassword: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, _ := os.ReadFile(vault)
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vault, OutputPath: dirOut, Overwrite: true, Password: "pw",
+	}); err == nil {
+		t.Fatal("expected bundle same-file rejection with Overwrite=true")
+	}
+	afterBytes, _ := os.ReadFile(vault)
+	if !bytes.Equal(origBytes, afterBytes) {
+		t.Fatal("input archive was modified")
+	}
+}

@@ -1105,6 +1105,21 @@ func InspectArchive(archivePath, password, keyfilePath, privKeyStr, trustedSigne
 	return res, nil
 }
 
+type limitedWriter struct {
+	w       io.Writer
+	written int64
+	max     int64
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if lw.max > 0 && lw.written+int64(len(p)) > lw.max {
+		return 0, fmt.Errorf("actual output exceeds --max-size (%d bytes)", lw.max)
+	}
+	n, err := lw.w.Write(p)
+	lw.written += int64(n)
+	return n, err
+}
+
 func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 	f, err := os.Open(opts.ArchivePath)
 	if err != nil {
@@ -1266,7 +1281,8 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		tmpOutPath := tmpOut.Name()
 		RegisterTempFile(tmpOutPath)
 		copyBuf := make([]byte, ChunkSize)
-		_, copyErr := io.CopyBuffer(tmpOut, teeStream, copyBuf)
+		lw := &limitedWriter{w: tmpOut, max: opts.MaxUncompressedSize}
+		_, copyErr := io.CopyBuffer(lw, teeStream, copyBuf)
 		Zeroize(copyBuf)
 		_ = tmpOut.Close()
 		if flateReader != nil {
@@ -1311,15 +1327,20 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			outDir = "xevqor.bundle.extracted"
 		}
 		bundleOK := false
+		type stagedBundleFile struct{ tmp, dst string }
+		var staged []stagedBundleFile
 		var createdDirs []string
 		defer func() {
-			for _, wf := range writtenFiles {
-				UnregisterTempFile(wf)
+			for _, sf := range staged {
+				UnregisterTempFile(sf.tmp)
 				if !bundleOK {
-					_ = os.Remove(wf)
+					_ = os.Remove(sf.tmp)
 				}
 			}
 			if !bundleOK {
+				for _, wf := range writtenFiles {
+					_ = os.Remove(wf)
+				}
 				for j := len(createdDirs) - 1; j >= 0; j-- {
 					_ = os.Remove(createdDirs[j])
 				}
@@ -1353,6 +1374,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			_ = pr.Close()
 			return nil, err
 		}
+		var totalBundleWritten int64
 		copyBuf := make([]byte, ChunkSize)
 		defer Zeroize(copyBuf)
 
@@ -1384,6 +1406,14 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				_ = pr.Close()
 				return nil, errors.New("blocked unsafe bundle path")
 			}
+			if filepath.Clean(targetPath) == filepath.Clean(opts.ArchivePath) {
+				_ = pr.Close()
+				return nil, fmt.Errorf("bundle entry %q cannot overwrite input archive", targetPath)
+			}
+			if tInfo, tErr := os.Stat(targetPath); tErr == nil && os.SameFile(st, tInfo) {
+				_ = pr.Close()
+				return nil, fmt.Errorf("bundle entry %q points to input archive", targetPath)
+			}
 			if !opts.Overwrite {
 				if _, err := os.Lstat(targetPath); err == nil {
 					_ = pr.Close()
@@ -1394,20 +1424,24 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				_ = pr.Close()
 				return nil, err
 			}
-			outF, err := os.Create(targetPath)
+			tmpF, err := os.CreateTemp(filepath.Dir(targetPath), ".xqr-dec-*")
 			if err != nil {
 				_ = pr.Close()
 				return nil, err
 			}
-			_, copyErr := io.CopyBuffer(outF, io.LimitReader(teeStream, int64(fSize)), copyBuf)
-			_ = outF.Close()
+			tmpPath := tmpF.Name()
+			RegisterTempFile(tmpPath)
+			lw := &limitedWriter{w: tmpF, written: totalBundleWritten, max: opts.MaxUncompressedSize}
+			_, copyErr := io.CopyBuffer(lw, io.LimitReader(teeStream, int64(fSize)), copyBuf)
+			_ = tmpF.Close()
 			if copyErr != nil {
-				_ = os.Remove(targetPath)
+				_ = os.Remove(tmpPath)
+				UnregisterTempFile(tmpPath)
 				_ = pr.Close()
 				return nil, copyErr
 			}
-			RegisterTempFile(targetPath)
-			writtenFiles = append(writtenFiles, targetPath)
+			totalBundleWritten = lw.written
+			staged = append(staged, stagedBundleFile{tmp: tmpPath, dst: targetPath})
 		}
 		if _, err := io.Copy(io.Discard, teeStream); err != nil {
 			_ = pr.Close()
@@ -1426,6 +1460,13 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		verifiedHex := hex.EncodeToString(decHasher.Sum(nil))
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
 			return nil, errors.New("internal bundle sha-256 parity mismatch")
+		}
+		for _, sf := range staged {
+			if err := os.Rename(sf.tmp, sf.dst); err != nil {
+				return nil, err
+			}
+			UnregisterTempFile(sf.tmp)
+			writtenFiles = append(writtenFiles, sf.dst)
 		}
 		bundleOK = true
 	}

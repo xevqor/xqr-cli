@@ -6,11 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 	"unicode"
 
 	"github.com/xevqor/xqr-cli/internal/xqr2"
@@ -88,6 +87,27 @@ func resolveKeyValue(val, expectedPrefix string) (string, error) {
 	return "", fmt.Errorf("no valid %s* key found in %s", expectedPrefix, clean)
 }
 
+var (
+	termMu            sync.Mutex
+	activeTermRestore func()
+)
+
+func setActiveTermRestore(fn func()) {
+	termMu.Lock()
+	activeTermRestore = fn
+	termMu.Unlock()
+}
+
+func restoreActiveTerminal() {
+	termMu.Lock()
+	fn := activeTermRestore
+	activeTermRestore = nil
+	termMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func readSecretPrompt(label string, confirm bool) (string, error) {
 	fi, err := os.Stdin.Stat()
 	if err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
@@ -104,29 +124,22 @@ func readSecretPrompt(label string, confirm bool) (string, error) {
 			fmt.Fprintln(os.Stderr, "Warning: terminal echo could not be disabled")
 		}
 		fmt.Fprint(os.Stderr, prompt)
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-		defer signal.Stop(sigCh)
+		var once sync.Once
 		restore := func() {
-			if ok {
-				restoreTerm()
-			}
-			fmt.Fprintln(os.Stderr)
+			once.Do(func() {
+				if ok {
+					restoreTerm()
+				}
+				fmt.Fprintln(os.Stderr)
+			})
 		}
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-sigCh:
-				restore()
-				xqr2.CleanupTempFiles()
-				os.Exit(130)
-			case <-done:
-			}
+		setActiveTermRestore(restore)
+		defer func() {
+			setActiveTermRestore(nil)
+			restore()
 		}()
 		reader := bufio.NewReader(os.Stdin)
 		line, rErr := reader.ReadString('\n')
-		close(done)
-		restore()
 		if rErr != nil && len(line) == 0 {
 			return "", rErr
 		}
