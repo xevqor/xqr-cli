@@ -262,19 +262,22 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 }
 
 func validateKeyfilePath(path string) error {
-        if path == "" {
-                return nil
-        }
-        info, err := os.Stat(path)
-        if err != nil {
-                return fmt.Errorf("cannot access keyfile %q: %w", path, err)
-        }
-        if info.IsDir() {
-                return fmt.Errorf("keyfile path %q is a directory, not a file", path)
-        }
-        f, err := os.Open(path)
-        if err != nil {
-                return fmt.Errorf("cannot read keyfile %q: %w", path, err)
-        }
-        return f.Close()
+	if path == "" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("cannot access keyfile %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("keyfile path %q is a directory, not a file", path)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("keyfile %q is empty (0 bytes)", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("cannot read keyfile %q: %w", path, err)
+	}
+	return f.Close()
 }

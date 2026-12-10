@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.0.7 (XQR2)"
+const cliVersion = "xqr 2.0.8 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -213,6 +213,12 @@ func cmdEnc(rawArgs []string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateKeyfilePath(keyfile); err != nil {
+		return err
+	}
+	if len(recips) > 4 {
+		return errors.New("maximum 4 X25519 recipients (-r) supported")
+	}
 	var resolvedRecips []string
 	for _, r := range recips {
 		pk, rErr := resolveKeyValue(r, "xqrpk1_")
@@ -342,6 +348,13 @@ func cmdDec(rawArgs []string) error {
 			return err
 		}
 	}
+	if err := validateKeyfilePath(keyfile); err != nil {
+		return err
+	}
+	maxBytes, err := parseByteSize(maxSizeStr)
+	if err != nil {
+		return err
+	}
 
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -381,10 +394,6 @@ func cmdDec(rawArgs []string) error {
 		}
 	}
 
-	maxBytes, err := parseByteSize(maxSizeStr)
-	if err != nil {
-		return err
-	}
 	res, err := xqr2.DecryptArchive(xqr2.DecryptOptions{
 		ArchivePath:         archivePath,
 		OutputPath:          outPath,
@@ -459,11 +468,43 @@ func cmdInfo(rawArgs []string) error {
 			return err
 		}
 	}
+	if err := validateKeyfilePath(keyfile); err != nil {
+		return err
+	}
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	hdr, _, err := xqr2.ReadArchiveHeader(f, st.Size())
+	f.Close()
+	if err != nil {
+		return err
+	}
 	pass := os.Getenv("XQR_PASS")
-	if (unlock || probeHidden) && pass == "" && privKey == "" {
-		pass, err = readSecretPrompt("Password", false)
-		if err != nil {
-			return err
+	if probeHidden && os.Getenv("XQR_HIDDEN_PASS") != "" {
+		pass = os.Getenv("XQR_HIDDEN_PASS")
+	}
+	if (unlock || probeHidden) && pass == "" {
+		if hdr.ModeCode == 2 && !probeHidden {
+			if privKey == "" {
+				return errors.New("this vault requires an X25519 private key (-i <key>)")
+			}
+		} else if hdr.ModeCode == 3 && privKey == "" && !probeHidden {
+			return errors.New("hybrid vault requires both -i <key> and passphrase")
+		} else {
+			label := "Password"
+			if probeHidden {
+				label = "Hidden password"
+			}
+			pass, err = readSecretPrompt(label, false)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	res, err := xqr2.InspectArchive(archivePath, pass, keyfile, privKey, trustedPub, probeHidden)
