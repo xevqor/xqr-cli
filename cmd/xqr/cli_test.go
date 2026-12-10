@@ -58,7 +58,7 @@ func TestCommandFailFastBeforePrompt(t *testing.T) {
 
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "plain.txt")
-	_ = os.WriteFile(src, []byte("hello xqr 2.0.8"), 0600)
+	_ = os.WriteFile(src, []byte("hello xqr 2.0.9"), 0600)
 	vault := filepath.Join(tmp, "out.xqr")
 	miss := filepath.Join(tmp, "nope.key")
 	zero := filepath.Join(tmp, "zero.key")
