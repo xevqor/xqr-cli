@@ -112,13 +112,17 @@ func ReadArchiveHeader(rs io.ReadSeeker, fileSize int64) (*Header, int64, error)
 	if fileSize < 48 {
 		return nil, 0, fmt.Errorf("truncated .xqr archive (%d bytes < 48-byte header)", fileSize)
 	}
+	var rsHdrErr error
 	if fileSize >= 255 {
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
 			return nil, 0, err
 		}
 		first255 := make([]byte, 255)
 		if _, err := io.ReadFull(rs, first255); err == nil {
-			if dec, rep, err := rsDecodeBlock(first255, 207); err == nil && len(dec) == 48 {
+			dec, rep, err := rsDecodeBlock(first255, 207)
+			if err != nil {
+				rsHdrErr = err
+			} else if len(dec) == 48 {
 				var hdr48 [48]byte
 				copy(hdr48[:], dec)
 				if h, err := ParseHeader(hdr48); err == nil && h.EccEnabled {
@@ -127,6 +131,8 @@ func ReadArchiveHeader(rs io.ReadSeeker, fileSize int64) (*Header, int64, error)
 					}
 					h.RepairedHdr = rep
 					return h, 255, nil
+				} else if err != nil {
+					rsHdrErr = err
 				}
 			}
 		}
@@ -143,6 +149,9 @@ func ReadArchiveHeader(rs io.ReadSeeker, fileSize int64) (*Header, int64, error)
 	}
 	h, err := ParseHeader(hdr48)
 	if err != nil {
+		if rsHdrErr != nil {
+			return nil, 0, fmt.Errorf("%v (rs-ecc header recovery failed: %v)", err, rsHdrErr)
+		}
 		return nil, 0, err
 	}
 	if h.EccEnabled {
