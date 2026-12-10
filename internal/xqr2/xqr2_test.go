@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+        "strings"
 )
 
 func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
@@ -239,4 +240,116 @@ func TestV203BundleSameFileAndAtomicTemp(t *testing.T) {
 	if !bytes.Equal(origBytes, afterBytes) {
 		t.Fatal("input archive was modified")
 	}
+}
+
+func TestVerifyManifestRejectsForgedSig(t *testing.T) {
+        _, priv, err := GenerateEd25519Pair()
+        if err != nil {
+                t.Fatal(err)
+        }
+        var h [48]byte
+        copy(h[0:4], "XQR2")
+        h[4] = 2
+        m := &Manifest{Fmt: "XQR2", Sha256: strings.Repeat("b", 64)}
+        if err := SignManifest(priv, h, m); err != nil {
+                t.Fatal(err)
+        }
+        raw, err := b64u.DecodeString(m.Sig)
+        if err != nil {
+                t.Fatal(err)
+        }
+        raw[0] ^= 0xFF
+        m.Sig = b64u.EncodeToString(raw)
+        if ok, _, err := VerifyManifest(h, m); ok || err == nil {
+                t.Fatal("expected forged Ed25519 signature to fail cryptographic verification")
+        }
+}
+
+func TestSenderTranscriptSurvivesRekey(t *testing.T) {
+        _, priv, err := GenerateEd25519Pair()
+        if err != nil {
+                t.Fatal(err)
+        }
+        var h [48]byte
+        copy(h[0:4], "XQR2")
+        h[4], h[5], h[6], h[7] = 2, 1, 1, 0x81
+        m := &Manifest{Fmt: "XQR2", Sha256: strings.Repeat("a", 64)}
+        if err := SignManifest(priv, h, m); err != nil {
+                t.Fatal(err)
+        }
+        hRekey := h
+        hRekey[5], hRekey[6] = 3, 2
+        hRekey[7] ^= 0x10
+        if ok, _, err := VerifyManifest(hRekey, m); err != nil || !ok {
+                t.Fatalf("re-key slot mutation must preserve sender signature: ok=%v err=%v", ok, err)
+        }
+        hTamperSalt := h
+        hTamperSalt[8] ^= 0xFF
+        if ok, _, _ := VerifyManifest(hTamperSalt, m); ok {
+                t.Fatal("outerSalt mutation must invalidate sender signature")
+        }
+}
+
+func TestRsEccMultiStripeRecovery(t *testing.T) {
+        tmp := t.TempDir()
+        src := filepath.Join(tmp, "multistripe.bin")
+        plain := make([]byte, 120000) // > 57,088 B (melintasi batas RS stripe 0 -> stripe 1)
+        if _, err := rand.Read(plain); err != nil {
+                t.Fatal(err)
+        }
+        if err := os.WriteFile(src, plain, 0600); err != nil {
+                t.Fatal(err)
+        }
+        vault := filepath.Join(tmp, "multistripe.xqr")
+        if _, err := EncryptArchive(EncryptOptions{
+                OuterFiles:    []InputFile{{DiskPath: src, RelPath: "multistripe.bin"}},
+                OutputPath:    vault,
+                Compress:      false,
+                EccEnabled:    true,
+                OuterPassword: "stripe-parity-password",
+        }); err != nil {
+                t.Fatal(err)
+        }
+        vb, err := os.ReadFile(vault)
+        if err != nil {
+                t.Fatal(err)
+        }
+        const streamStart = 19467 // 255B header + 432B keyring + 18,780B manifest
+        const stripeBytes = 65280 // 256 * 255
+        if len(vb) <= streamStart+2*stripeBytes {
+                t.Fatalf("unexpectedly small multi-stripe vault: %d bytes", len(vb))
+        }
+        // Suntikkan korupsi di Stripe 0, lintas batas Stripe 0->1, dan di dalam Stripe 1
+        for _, off := range []int{
+                streamStart + 257,
+                streamStart + stripeBytes - 2,
+                streamStart + stripeBytes - 1,
+                streamStart + stripeBytes,
+                streamStart + stripeBytes + 1,
+                streamStart + stripeBytes + 512,
+        } {
+                vb[off] ^= 0xA5
+        }
+        if err := os.WriteFile(vault, vb, 0600); err != nil {
+                t.Fatal(err)
+        }
+        outFile := filepath.Join(tmp, "recovered.bin")
+        res, err := DecryptArchive(DecryptOptions{
+                ArchivePath: vault,
+                OutputPath:  outFile,
+                Password:    "stripe-parity-password",
+        })
+        if err != nil {
+                t.Fatalf("multi-stripe RS-ECC recovery failed: %v", err)
+        }
+        if res.RepairedBytes < 6 {
+                t.Fatalf("expected at least 6 repaired bytes across stripes, got %d", res.RepairedBytes)
+        }
+        got, err := os.ReadFile(outFile)
+        if err != nil {
+                t.Fatal(err)
+        }
+        if !bytes.Equal(got, plain) {
+                t.Fatal("recovered multi-stripe payload mismatch")
+        }
 }

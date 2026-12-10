@@ -19,38 +19,38 @@
 
 ---
 
-## Installation & Verification (`v2.0.6`)
+## Installation & Verification (`v2.0.7`)
 
-Download the static binary for your platform from [GitHub Releases (`v2.0.6`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.6) and verify its digest against `SHA256SUMS.txt`:
+Download the static binary for your platform from [GitHub Releases (`v2.0.7`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.7) and verify its digest against `SHA256SUMS.txt`:
 
-| Platform | Binary Asset | SHA-256 Checksum (`v2.0.6`) |
+| Platform | Binary Asset | SHA-256 Checksum (`v2.0.7`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `5bdf1d019c26a20a6f44e92b25dccaec4d893913108eae17053b48dba294c2e0` |
-| **Linux (x86_64)** | `xqr-linux-amd64` | `aae9c93ab3b782bbd496759585612586a3749761bf66beafd3f9b57b0b37bd32` |
-| **Linux (ARM64)** | `xqr-linux-arm64` | `23d3b248b4ee4bdd3eaba8eb6070043dbee4cb9a05f26c906aad1431762fe6f4` |
-| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `63a43ced6e49f7de495e198ab99da3f0bf485fed657d036d3efdaf4a4d5ec6d3` |
-| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `ab69559a4fc5b92ff44b18ff22c74e761585844325995644dd8d029753a93d39` |
-| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `a94e7fc1426448d560e612e45ccba79cc574486cef2d0d3e0431ca66cefaa305` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `63a85204788fa97587d784e3e13603ceba21351ff4b66789dde066cb2be619ce` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `d6d39295fd0f3b80d2cc3b229df072297e05ce042879a2c70a45d2c4b955e00f` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `cf107d44dcde8357d9d5bbc6757e48728d97719a028e794303e8d818ba43a73d` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `7dc52140a9e117573d4e9210b8bb21ff611e8c529a6ad6a95b1cf1dbaffe1b31` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `54915ef1e464763dafeb42ebe62a4b646de651f87b96c4c3d780491cbc88c0f4` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `5a6beff3e9fbc99e61d19991061ff963c210a3575ac98f7fec3298f95194777c` |
 
 ### Quick Install & Provenance Verification
 
 ```bash
 # Android (Termux)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.6/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.7/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.6/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.7/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.6/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.7/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.6/xqr-windows-amd64.exe -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.7/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
 echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
-git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.6
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.7
 ```
 
 ---
@@ -126,7 +126,8 @@ xqr info vault.xqr -i my.key -t sig.key
 
 ## Security Hardening & Build from Source
 
-* **Explicit RS-ECC Header Diagnostics & Interop Suite (`v2.0.6`):** Surfaces explicit `rs-ecc header recovery failed` diagnostics when header corruption exceeds the 103-byte `RS(255,48)` correction ceiling, backed by embedded web-to-CLI golden vectors.
+* **Cryptographic Negative-Branch & Multi-Stripe RS-ECC Verification (`v2.0.7`):** Exercises Ed25519 forged-signature rejection, re-key slot transcript invariance, multi-stripe `RS(255,223)` recovery above 57,088 B, and fail-fast keyfile validation prior to interactive prompts.
+* **Explicit RS-ECC Header Diagnostics & Interop Suite (`v2.0.7`):** Surfaces explicit `rs-ecc header recovery failed` diagnostics when header corruption exceeds the 103-byte `RS(255,48)` correction ceiling, backed by embedded web-to-CLI golden vectors.
 * **Atomic Staging & Rollback (`v2.0.5`):** Single-file and multi-file bundle extractions stream into temporary `.xqr-dec-*` files before atomic `os.Rename`, rolling back partial files and newly created directories on error or `SIGINT`/`SIGTERM`.
 * **Safe Terminal Echo Restoration:** Interactive passphrase prompts restore terminal echo atomically prior to temporary file cleanup when interrupted (`Ctrl-C`).
 * **Same-File & Path Traversal Defense:** `os.SameFile` guards prevent overwriting the source archive during `enc` or `dec` (including individual entries inside extracted bundles), while `SanitizeRelPath` blocks directory traversal.
