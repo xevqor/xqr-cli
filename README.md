@@ -19,38 +19,38 @@
 
 ---
 
-## Installation & Verification (`v2.0.9`)
+## Installation & Verification (`v2.0.10`)
 
-Download the static binary for your platform from [GitHub Releases (`v2.0.9`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.9) and verify its digest against `SHA256SUMS.txt`:
+Download the static binary for your platform from [GitHub Releases (`v2.0.10`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.10) and verify its digest against `SHA256SUMS.txt`:
 
-| Platform | Binary Asset | SHA-256 Checksum (`v2.0.9`) |
+| Platform | Binary Asset | SHA-256 Checksum (`v2.0.10`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `f5df2d675aab1c0e2b8131e426c877c6fbe916d4a08833fca0a062caf0e8c68d` |
-| **Linux (x86_64)** | `xqr-linux-amd64` | `bcfbc3fb26384b99083e38848a754cd8e8b1aa8a33ef8f0d1a2f59d2779a7c1a` |
-| **Linux (ARM64)** | `xqr-linux-arm64` | `c462e071c13f786682934b4ab1e3a8998dfde20e7205e7864acd8e1d1083bcc7` |
-| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `447e7043ff209a905696efc5abed798653cefd477d1771ba4780bb16f7b5b79d` |
-| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `e39495ec7f77db3b1589345b3c9f49c0ea0d4d86b1131b932db6105162e76613` |
-| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `d8bcbc4de2b729f484c2c5957b501ee54423e5cb3df923b394fa667d5df59b3e` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `d67b9cc801f4b07bfdae69be6ba95b354d228e9db7269aae4e69204208e42716` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `638fad2ca9049f53203c40473e1a481896cde52629a4d938f67fb5604444dc58` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `4cdc11aab9ee986a7a195e700550f1b87bb0a5734e3b4f1bb2a92ecc37747567` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `c16b36940f778f4cf588f21f328bfffb9106a508116f526ed062e71c158f0f04` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `bb93ad5add222c1fb917a9e28dae928d982dbf6e9156872f866fb2422782a85a` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `549387bd823c84ce35e19ea31d5e3124f0c160bfc837c2198da6a3fdbc8f6f2a` |
 
 ### Quick Install & Provenance Verification
 
 ```bash
 # Android (Termux)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.9/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.9/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.9/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.9/xqr-windows-amd64.exe -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
 echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
-git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.9
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.10
 ```
 
 ---
@@ -80,7 +80,7 @@ git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.9
 | `-s <priv/file>` | Sign encrypted manifest with an `Ed25519` private key (`xqrsigsk1_*` or key file path). |
 | `-t <pub/file>` | Verify trusted `Ed25519` sender public key (`xqrsigpk1_*` or key file path; fail-closed). |
 | `--hidden <path>` | Embed an independent hidden volume during `enc`, or unlock it during `dec` / `info`. |
-| `--pad <size>` | Pad output vault size to a uniform bucket (e.g., `10M`, `100M`, `500M`, `1G`). |
+| `--pad <size>` | Pad output vault size to a uniform bucket (defaults to auto `64 KB` when compressed, `1 MB` for `--hidden` decoy vaults). |
 | `--max` / `--max-size <n>` | Paranoid `3,000,000` KDF rounds (`--max`); abort decryption above uncompressed limit (`--max-size`). |
 | `-u` | Prompt for passphrase to unlock and inspect encrypted manifest metadata during `xqr info`. |
 | `--no-ecc` / `--no-zip` | Disable default `RS(255,48)`+`RS(255,223)` ECC or internal `DEFLATE-RAW` stream compression (not `.zip` bundling). |
@@ -126,6 +126,7 @@ xqr info vault.xqr -i my.key -t sig.key
 
 ## Security Hardening & Build from Source
 
+* **Auto-Padding Shields & Header Bounds Validation (`v2.0.10`):** Automatically aligns compressed vaults to `64 KB` and `--hidden` decoy containers to `1 MB` when `--pad` is omitted, enables X25519/Hybrid `--hidden` probing on passphrase outer vaults, and rejects out-of-range `modeCode`/`kdfCode` headers.
 * **Cryptographic Negative-Branch & Multi-Stripe RS-ECC Verification (`v2.0.9`):** Exercises Ed25519 forged-signature rejection, re-key slot transcript invariance, multi-stripe `RS(255,223)` recovery above 57,088 B, and fail-fast keyfile validation prior to interactive prompts.
 * **Explicit RS-ECC Header Diagnostics & Interop Suite (`v2.0.9`):** Surfaces explicit `rs-ecc header recovery failed` diagnostics when header corruption exceeds the 103-byte `RS(255,48)` correction ceiling, backed by embedded web-to-CLI golden vectors.
 * **Atomic Staging & Rollback (`v2.0.5`):** Single-file and multi-file bundle extractions stream into temporary `.xqr-dec-*` files before atomic `os.Rename`, rolling back partial files and newly created directories on error or `SIGINT`/`SIGTERM`.

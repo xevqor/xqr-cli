@@ -353,3 +353,50 @@ func TestRsEccMultiStripeRecovery(t *testing.T) {
                 t.Fatal("recovered multi-stripe payload mismatch")
         }
 }
+
+func TestAutoPaddingAndHeaderValidation(t *testing.T) {
+    tmp := t.TempDir()
+    src := filepath.Join(tmp, "note.txt")
+    if err := os.WriteFile(src, bytes.Repeat([]byte("XEVQOR-SHIELD-"), 500), 0600); err != nil {
+        t.Fatal(err)
+    }
+    vComp := filepath.Join(tmp, "comp.xqr")
+    resComp, err := EncryptArchive(EncryptOptions{
+        OuterFiles:    []InputFile{{DiskPath: src, RelPath: "note.txt", Size: 7000}},
+        OutputPath:    vComp,
+        Compress:      true,
+        EccEnabled:    true,
+        OuterPassword: "outer-pass-shield",
+    })
+    if err != nil {
+        t.Fatal(err)
+    }
+    if resComp.EffectiveBucket != 65536 || resComp.VaultSize%65536 != 0 {
+        t.Fatalf("expected 64KB auto-pad, got bucket=%d size=%d", resComp.EffectiveBucket, resComp.VaultSize)
+    }
+    vDecoy := filepath.Join(tmp, "decoy.xqr")
+    resDecoy, err := EncryptArchive(EncryptOptions{
+        OuterFiles:     []InputFile{{DiskPath: src, RelPath: "note.txt", Size: 7000}},
+        HiddenFiles:    []InputFile{{DiskPath: src, RelPath: "secret.txt", Size: 7000}},
+        OutputPath:     vDecoy,
+        Compress:       false,
+        EccEnabled:     true,
+        OuterPassword:  "outer-pass-shield",
+        HiddenPassword: "hidden-pass-shield",
+    })
+    if err != nil {
+        t.Fatal(err)
+    }
+    if resDecoy.EffectiveBucket != HiddenAlign || resDecoy.VaultSize%HiddenAlign != 0 {
+        t.Fatalf("expected 1MB auto-pad for decoy, got bucket=%d size=%d", resDecoy.EffectiveBucket, resDecoy.VaultSize)
+    }
+    var s1, s2 [16]byte
+    badMode, _ := BuildHeader(9, 1, false, false, s1, s2)
+    if _, err := ParseHeader(badMode); err == nil {
+        t.Fatal("expected error for invalid modeCode")
+    }
+    badKdf, _ := BuildHeader(1, 9, false, false, s1, s2)
+    if _, err := ParseHeader(badKdf); err == nil {
+        t.Fatal("expected error for invalid kdfCode")
+    }
+}

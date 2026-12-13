@@ -78,6 +78,12 @@ func ParseHeader(hdr48 [48]byte) (*Header, error) {
 	if expectedCrc != actualCrc {
 		return nil, errors.New("corrupted .xqr public header (crc32 mismatch)")
 	}
+	if hdr48[5] < 1 || hdr48[5] > 3 {
+		return nil, fmt.Errorf("unsupported .xqr auth mode (0x%02x)", hdr48[5])
+	}
+	if hdr48[6] < 1 || hdr48[6] > 2 {
+		return nil, fmt.Errorf("unsupported .xqr kdf profile (0x%02x)", hdr48[6])
+	}
 	flags := hdr48[7]
 	slotCount := int((flags >> 5) & 0x07)
 	if slotCount == 0 {

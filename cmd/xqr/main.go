@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.0.9 (XQR2)"
+const cliVersion = "xqr 2.0.10 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -300,6 +300,9 @@ func cmdEnc(rawArgs []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "\r%60s\r", "")
 	fmt.Printf("Locked -> %s (%s)\n", res.OutputPath, formatBytes(res.VaultSize))
+	if res.AutoPadReason != "" {
+		fmt.Printf("Padding: %s\n", res.AutoPadReason)
+	}
 	fmt.Printf("SHA-256: %s\n", res.PostSha256)
 	if res.HiddenMeta != nil {
 		fmt.Println("Dual-Volume: Outer + Hidden embedded")

@@ -85,6 +85,8 @@ type EncryptResult struct {
 	HiddenMeta      *Manifest
 	CompAutoSkipped bool
 	RepairedNotice  string
+	EffectiveBucket int64
+	AutoPadReason   string
 }
 
 type DecryptOptions struct {
@@ -784,20 +786,23 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		totalWritten += wHidden
 	}
 
-	if opts.BucketSize > 0 {
-		remBucket := (opts.BucketSize - (totalWritten % opts.BucketSize)) % opts.BucketSize
+	effBucket := opts.BucketSize
+	var autoPadReason string
+	if effBucket <= 0 {
+		if decoy {
+			effBucket = HiddenAlign
+			autoPadReason = "auto 1 MB (hidden decoy plausibility shield)"
+		} else if actualComp {
+			effBucket = 65536
+			autoPadReason = "auto 64 KB (compression oracle shield)"
+		}
+	}
+	if effBucket > 0 {
+		remBucket := (effBucket - (totalWritten % effBucket)) % effBucket
 		if err := writeRandomNoise(teeOut, remBucket); err != nil {
 			return nil, err
 		}
 		totalWritten += remBucket
-	} else if decoy {
-		var rndTail [4]byte
-		_, _ = rand.Read(rndTail[:])
-		extraTail := int64(32768 + (binary.LittleEndian.Uint32(rndTail[:]) % 98304))
-		if err := writeRandomNoise(teeOut, extraTail); err != nil {
-			return nil, err
-		}
-		totalWritten += extraTail
 	}
 
 	if err := tmpFile.Sync(); err != nil {
@@ -824,6 +829,8 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		PostSha256:      hex.EncodeToString(vaultHasher.Sum(nil)),
 		OuterMeta:       outerSource.meta,
 		CompAutoSkipped: outerSource.compAutoSkipped,
+		EffectiveBucket: effBucket,
+		AutoPadReason:   autoPadReason,
 	}
 	if decoy {
 		res.HiddenMeta = hiddenSource.meta
@@ -973,7 +980,7 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 		}
 		var privKey *ecdh.PrivateKey
 		var pkR32 []byte
-		if hdr.ModeCode != 1 && strings.TrimSpace(privKeyStr) != "" {
+		if strings.TrimSpace(privKeyStr) != "" {
 			privKey, pkR32, _ = ParseX25519Priv(privKeyStr)
 		}
 
@@ -984,13 +991,12 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 				continue
 			}
 			var hFek []byte
-			if hdr.ModeCode != 1 && privKey != nil {
-				var hybridPass []byte
-				if hdr.ModeCode == 3 {
-					hybridPass = hidPassKek
+			if privKey != nil {
+				if hidPassKek != nil {
+					hFek = unwrapX25519Slots(hKr, privKey, pkR32, hidPassKek, "HID", hdr.Raw48)
 				}
-				if hdr.ModeCode != 3 || hybridPass != nil {
-					hFek = unwrapX25519Slots(hKr, privKey, pkR32, hybridPass, "HID", hdr.Raw48)
+				if hFek == nil {
+					hFek = unwrapX25519Slots(hKr, privKey, pkR32, nil, "HID", hdr.Raw48)
 				}
 			}
 			if hFek == nil && hidPassKek != nil {
@@ -1178,6 +1184,9 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		return nil, fmt.Errorf("uncompressed size (%d bytes) exceeds --max-size (%d bytes)", expectedUncomp, opts.MaxUncompressedSize)
 	}
 	expectedCipherPlain := uv.meta.StreamBytes()
+	if expectedCipherPlain < 0 {
+		return nil, errors.New("corrupted encrypted stream size in manifest")
+	}
 	pr, pw := io.Pipe()
 	decErrCh := make(chan error, 1)
 
