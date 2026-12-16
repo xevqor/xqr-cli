@@ -80,6 +80,9 @@ func BuildSenderTranscriptV2(hdr48 [48]byte, m *Manifest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(canon) < 0 || len(canon) > 1<<20 {
+		return nil, errors.New("manifest transcript exceeds maximum size")
+	}
 	prefix := "XEVQOR-ED25519-SEALED-SENDER-V2"
 	out := make([]byte, len(prefix)+37+len(canon))
 	p := copy(out, prefix)
