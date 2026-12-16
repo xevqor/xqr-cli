@@ -1,6 +1,7 @@
 package xqr2
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -52,6 +53,42 @@ func BuildSenderTranscript(hdr48 [48]byte, payloadSha256 string) []byte {
 	return out
 }
 
+func CanonicalizeManifest(m *Manifest) ([]byte, error) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	delete(obj, "sig")
+	delete(obj, "sigPub")
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func BuildSenderTranscriptV2(hdr48 [48]byte, m *Manifest) ([]byte, error) {
+	canon, err := CanonicalizeManifest(m)
+	if err != nil {
+		return nil, err
+	}
+	prefix := "XEVQOR-ED25519-SEALED-SENDER-V2"
+	out := make([]byte, len(prefix)+37+len(canon))
+	p := copy(out, prefix)
+	p += copy(out[p:], hdr48[0:5])
+	p += copy(out[p:], hdr48[8:40])
+	copy(out[p:], canon)
+	return out, nil
+}
+
 func SignManifest(privKeyStr string, hdr48 [48]byte, m *Manifest) error {
 	clean := strings.TrimSpace(privKeyStr)
 	if clean == "" {
@@ -65,11 +102,16 @@ func SignManifest(privKeyStr string, hdr48 [48]byte, m *Manifest) error {
 		Zeroize(seed)
 		return errors.New("invalid ed25519 signer key length")
 	}
+	transcript, err := BuildSenderTranscriptV2(hdr48, m)
+	if err != nil {
+		Zeroize(seed)
+		return err
+	}
 	priv := ed25519.NewKeyFromSeed(seed)
 	Zeroize(seed)
 	defer Zeroize(priv)
 	pub := priv.Public().(ed25519.PublicKey)
-	sig := ed25519.Sign(priv, BuildSenderTranscript(hdr48, m.Sha256))
+	sig := ed25519.Sign(priv, transcript)
 	m.SigPub = "xqrsigpk1_" + b64u.EncodeToString(pub)
 	m.Sig = b64u.EncodeToString(sig)
 	return nil
@@ -90,10 +132,15 @@ func VerifyManifest(hdr48 [48]byte, m *Manifest) (bool, string, error) {
 	if err != nil || len(sigBytes) != 64 {
 		return false, "", errors.New("invalid ed25519 signature length")
 	}
-	if !ed25519.Verify(ed25519.PublicKey(pubRaw), BuildSenderTranscript(hdr48, m.Sha256), sigBytes) {
-		return false, "", errors.New("ed25519 sender signature verification failed")
+	pub := ed25519.PublicKey(pubRaw)
+	t2, err := BuildSenderTranscriptV2(hdr48, m)
+	if err == nil && ed25519.Verify(pub, t2, sigBytes) {
+		return true, m.SigPub, nil
 	}
-	return true, m.SigPub, nil
+	if ed25519.Verify(pub, BuildSenderTranscript(hdr48, m.Sha256), sigBytes) {
+		return true, m.SigPub, nil
+	}
+	return false, "", errors.New("ed25519 sender signature verification failed")
 }
 
 func PackFixedMetadata(m *Manifest) ([]byte, error) {

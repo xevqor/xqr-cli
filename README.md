@@ -19,38 +19,38 @@
 
 ---
 
-## Installation & Verification (`v2.0.10`)
+## Installation & Verification (`v2.0.11`)
 
-Download the static binary for your platform from [GitHub Releases (`v2.0.10`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.10) and verify its digest against `SHA256SUMS.txt`:
+Download the static binary for your platform from [GitHub Releases (`v2.0.11`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.0.11) and verify its digest against `SHA256SUMS.txt`:
 
-| Platform | Binary Asset | SHA-256 Checksum (`v2.0.10`) |
+| Platform | Binary Asset | SHA-256 Checksum (`v2.0.11`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `d67b9cc801f4b07bfdae69be6ba95b354d228e9db7269aae4e69204208e42716` |
-| **Linux (x86_64)** | `xqr-linux-amd64` | `638fad2ca9049f53203c40473e1a481896cde52629a4d938f67fb5604444dc58` |
-| **Linux (ARM64)** | `xqr-linux-arm64` | `4cdc11aab9ee986a7a195e700550f1b87bb0a5734e3b4f1bb2a92ecc37747567` |
-| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `c16b36940f778f4cf588f21f328bfffb9106a508116f526ed062e71c158f0f04` |
-| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `bb93ad5add222c1fb917a9e28dae928d982dbf6e9156872f866fb2422782a85a` |
-| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `549387bd823c84ce35e19ea31d5e3124f0c160bfc837c2198da6a3fdbc8f6f2a` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `132a547b8257fc76563d0b3e51042fff514b70e150332de683dc386a720ba80d` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `7019214d33c568423739a5107260f9974a7e62105fe5c6c21549b6e1de9e0435` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `4fb6a1b4a5fb8c05e8ad1ecea8241cc12c6d2430c74265a98f6d60eec0dccbc3` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `c8cb19bf41a04b684cf2ea9d556b3c35debc9f98b9bd5fd24025433d115f161f` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `7636149e4d8799c02d03fca865527641c01a80f10184646aef7881c9904ff5b0` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `4edbf2bdafa277c82d8ee57cdf4913e267556b3201d2a9427d4ebcda900b9761` |
 
 ### Quick Install & Provenance Verification
 
 ```bash
 # Android (Termux)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.11/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.11/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.0.11/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.10/xqr-windows-amd64.exe -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.0.11/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
 echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
-git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.10
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.0.11
 ```
 
 ---
@@ -126,6 +126,7 @@ xqr info vault.xqr -i my.key -t sig.key
 
 ## Security Hardening & Build from Source
 
+* **Sealed Sender V2 Canonical Signing (`v2.0.11`):** Aligns Ed25519 sender signatures with `XEVQOR-ED25519-SEALED-SENDER-V2` canonical JSON manifest transcripts for full Web/CLI interoperability while preserving V1 verification fallback.
 * **Auto-Padding Shields & Header Bounds Validation (`v2.0.10`):** Automatically aligns compressed vaults to `64 KB` and `--hidden` decoy containers to `1 MB` when `--pad` is omitted, enables X25519/Hybrid `--hidden` probing on passphrase outer vaults, and rejects out-of-range `modeCode`/`kdfCode` headers.
 * **Cryptographic Negative-Branch & Multi-Stripe RS-ECC Verification (`v2.0.9`):** Exercises Ed25519 forged-signature rejection, re-key slot transcript invariance, multi-stripe `RS(255,223)` recovery above 57,088 B, and fail-fast keyfile validation prior to interactive prompts.
 * **Explicit RS-ECC Header Diagnostics & Interop Suite (`v2.0.9`):** Surfaces explicit `rs-ecc header recovery failed` diagnostics when header corruption exceeds the 103-byte `RS(255,48)` correction ceiling, backed by embedded web-to-CLI golden vectors.

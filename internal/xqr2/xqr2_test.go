@@ -2,11 +2,12 @@ package xqr2
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
-        "strings"
 )
 
 func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
@@ -243,160 +244,195 @@ func TestV203BundleSameFileAndAtomicTemp(t *testing.T) {
 }
 
 func TestVerifyManifestRejectsForgedSig(t *testing.T) {
-        _, priv, err := GenerateEd25519Pair()
-        if err != nil {
-                t.Fatal(err)
-        }
-        var h [48]byte
-        copy(h[0:4], "XQR2")
-        h[4] = 2
-        m := &Manifest{Fmt: "XQR2", Sha256: strings.Repeat("b", 64)}
-        if err := SignManifest(priv, h, m); err != nil {
-                t.Fatal(err)
-        }
-        raw, err := b64u.DecodeString(m.Sig)
-        if err != nil {
-                t.Fatal(err)
-        }
-        raw[0] ^= 0xFF
-        m.Sig = b64u.EncodeToString(raw)
-        if ok, _, err := VerifyManifest(h, m); ok || err == nil {
-                t.Fatal("expected forged Ed25519 signature to fail cryptographic verification")
-        }
+	_, priv, err := GenerateEd25519Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h [48]byte
+	copy(h[0:4], "XQR2")
+	h[4] = 2
+	m := &Manifest{Fmt: "XQR2", Sha256: strings.Repeat("b", 64)}
+	if err := SignManifest(priv, h, m); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := b64u.DecodeString(m.Sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[0] ^= 0xFF
+	m.Sig = b64u.EncodeToString(raw)
+	if ok, _, err := VerifyManifest(h, m); ok || err == nil {
+		t.Fatal("expected forged Ed25519 signature to fail cryptographic verification")
+	}
 }
 
 func TestSenderTranscriptSurvivesRekey(t *testing.T) {
-        _, priv, err := GenerateEd25519Pair()
-        if err != nil {
-                t.Fatal(err)
-        }
-        var h [48]byte
-        copy(h[0:4], "XQR2")
-        h[4], h[5], h[6], h[7] = 2, 1, 1, 0x81
-        m := &Manifest{Fmt: "XQR2", Sha256: strings.Repeat("a", 64)}
-        if err := SignManifest(priv, h, m); err != nil {
-                t.Fatal(err)
-        }
-        hRekey := h
-        hRekey[5], hRekey[6] = 3, 2
-        hRekey[7] ^= 0x10
-        if ok, _, err := VerifyManifest(hRekey, m); err != nil || !ok {
-                t.Fatalf("re-key slot mutation must preserve sender signature: ok=%v err=%v", ok, err)
-        }
-        hTamperSalt := h
-        hTamperSalt[8] ^= 0xFF
-        if ok, _, _ := VerifyManifest(hTamperSalt, m); ok {
-                t.Fatal("outerSalt mutation must invalidate sender signature")
-        }
+	_, priv, err := GenerateEd25519Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h [48]byte
+	copy(h[0:4], "XQR2")
+	h[4], h[5], h[6], h[7] = 2, 1, 1, 0x81
+	m := &Manifest{Fmt: "XQR2", Sha256: strings.Repeat("a", 64)}
+	if err := SignManifest(priv, h, m); err != nil {
+		t.Fatal(err)
+	}
+	hRekey := h
+	hRekey[5], hRekey[6] = 3, 2
+	hRekey[7] ^= 0x10
+	if ok, _, err := VerifyManifest(hRekey, m); err != nil || !ok {
+		t.Fatalf("re-key slot mutation must preserve sender signature: ok=%v err=%v", ok, err)
+	}
+	hTamperSalt := h
+	hTamperSalt[8] ^= 0xFF
+	if ok, _, _ := VerifyManifest(hTamperSalt, m); ok {
+		t.Fatal("outerSalt mutation must invalidate sender signature")
+	}
 }
 
 func TestRsEccMultiStripeRecovery(t *testing.T) {
-        tmp := t.TempDir()
-        src := filepath.Join(tmp, "multistripe.bin")
-        plain := make([]byte, 120000) // > 57,088 B (melintasi batas RS stripe 0 -> stripe 1)
-        if _, err := rand.Read(plain); err != nil {
-                t.Fatal(err)
-        }
-        if err := os.WriteFile(src, plain, 0600); err != nil {
-                t.Fatal(err)
-        }
-        vault := filepath.Join(tmp, "multistripe.xqr")
-        if _, err := EncryptArchive(EncryptOptions{
-                OuterFiles:    []InputFile{{DiskPath: src, RelPath: "multistripe.bin"}},
-                OutputPath:    vault,
-                Compress:      false,
-                EccEnabled:    true,
-                OuterPassword: "stripe-parity-password",
-        }); err != nil {
-                t.Fatal(err)
-        }
-        vb, err := os.ReadFile(vault)
-        if err != nil {
-                t.Fatal(err)
-        }
-        const streamStart = 19467 // 255B header + 432B keyring + 18,780B manifest
-        const stripeBytes = 65280 // 256 * 255
-        if len(vb) <= streamStart+2*stripeBytes {
-                t.Fatalf("unexpectedly small multi-stripe vault: %d bytes", len(vb))
-        }
-        // Suntikkan korupsi di Stripe 0, lintas batas Stripe 0->1, dan di dalam Stripe 1
-        for _, off := range []int{
-                streamStart + 257,
-                streamStart + stripeBytes - 2,
-                streamStart + stripeBytes - 1,
-                streamStart + stripeBytes,
-                streamStart + stripeBytes + 1,
-                streamStart + stripeBytes + 512,
-        } {
-                vb[off] ^= 0xA5
-        }
-        if err := os.WriteFile(vault, vb, 0600); err != nil {
-                t.Fatal(err)
-        }
-        outFile := filepath.Join(tmp, "recovered.bin")
-        res, err := DecryptArchive(DecryptOptions{
-                ArchivePath: vault,
-                OutputPath:  outFile,
-                Password:    "stripe-parity-password",
-        })
-        if err != nil {
-                t.Fatalf("multi-stripe RS-ECC recovery failed: %v", err)
-        }
-        if res.RepairedBytes < 6 {
-                t.Fatalf("expected at least 6 repaired bytes across stripes, got %d", res.RepairedBytes)
-        }
-        got, err := os.ReadFile(outFile)
-        if err != nil {
-                t.Fatal(err)
-        }
-        if !bytes.Equal(got, plain) {
-                t.Fatal("recovered multi-stripe payload mismatch")
-        }
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "multistripe.bin")
+	plain := make([]byte, 120000) // > 57,088 B (melintasi batas RS stripe 0 -> stripe 1)
+	if _, err := rand.Read(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, plain, 0600); err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(tmp, "multistripe.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:    []InputFile{{DiskPath: src, RelPath: "multistripe.bin"}},
+		OutputPath:    vault,
+		Compress:      false,
+		EccEnabled:    true,
+		OuterPassword: "stripe-parity-password",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vb, err := os.ReadFile(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const streamStart = 19467 // 255B header + 432B keyring + 18,780B manifest
+	const stripeBytes = 65280 // 256 * 255
+	if len(vb) <= streamStart+2*stripeBytes {
+		t.Fatalf("unexpectedly small multi-stripe vault: %d bytes", len(vb))
+	}
+	// Suntikkan korupsi di Stripe 0, lintas batas Stripe 0->1, dan di dalam Stripe 1
+	for _, off := range []int{
+		streamStart + 257,
+		streamStart + stripeBytes - 2,
+		streamStart + stripeBytes - 1,
+		streamStart + stripeBytes,
+		streamStart + stripeBytes + 1,
+		streamStart + stripeBytes + 512,
+	} {
+		vb[off] ^= 0xA5
+	}
+	if err := os.WriteFile(vault, vb, 0600); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(tmp, "recovered.bin")
+	res, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vault,
+		OutputPath:  outFile,
+		Password:    "stripe-parity-password",
+	})
+	if err != nil {
+		t.Fatalf("multi-stripe RS-ECC recovery failed: %v", err)
+	}
+	if res.RepairedBytes < 6 {
+		t.Fatalf("expected at least 6 repaired bytes across stripes, got %d", res.RepairedBytes)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatal("recovered multi-stripe payload mismatch")
+	}
 }
 
 func TestAutoPaddingAndHeaderValidation(t *testing.T) {
-    tmp := t.TempDir()
-    src := filepath.Join(tmp, "note.txt")
-    if err := os.WriteFile(src, bytes.Repeat([]byte("XEVQOR-SHIELD-"), 500), 0600); err != nil {
-        t.Fatal(err)
-    }
-    vComp := filepath.Join(tmp, "comp.xqr")
-    resComp, err := EncryptArchive(EncryptOptions{
-        OuterFiles:    []InputFile{{DiskPath: src, RelPath: "note.txt", Size: 7000}},
-        OutputPath:    vComp,
-        Compress:      true,
-        EccEnabled:    true,
-        OuterPassword: "outer-pass-shield",
-    })
-    if err != nil {
-        t.Fatal(err)
-    }
-    if resComp.EffectiveBucket != 65536 || resComp.VaultSize%65536 != 0 {
-        t.Fatalf("expected 64KB auto-pad, got bucket=%d size=%d", resComp.EffectiveBucket, resComp.VaultSize)
-    }
-    vDecoy := filepath.Join(tmp, "decoy.xqr")
-    resDecoy, err := EncryptArchive(EncryptOptions{
-        OuterFiles:     []InputFile{{DiskPath: src, RelPath: "note.txt", Size: 7000}},
-        HiddenFiles:    []InputFile{{DiskPath: src, RelPath: "secret.txt", Size: 7000}},
-        OutputPath:     vDecoy,
-        Compress:       false,
-        EccEnabled:     true,
-        OuterPassword:  "outer-pass-shield",
-        HiddenPassword: "hidden-pass-shield",
-    })
-    if err != nil {
-        t.Fatal(err)
-    }
-    if resDecoy.EffectiveBucket != HiddenAlign || resDecoy.VaultSize%HiddenAlign != 0 {
-        t.Fatalf("expected 1MB auto-pad for decoy, got bucket=%d size=%d", resDecoy.EffectiveBucket, resDecoy.VaultSize)
-    }
-    var s1, s2 [16]byte
-    badMode, _ := BuildHeader(9, 1, false, false, s1, s2)
-    if _, err := ParseHeader(badMode); err == nil {
-        t.Fatal("expected error for invalid modeCode")
-    }
-    badKdf, _ := BuildHeader(1, 9, false, false, s1, s2)
-    if _, err := ParseHeader(badKdf); err == nil {
-        t.Fatal("expected error for invalid kdfCode")
-    }
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "note.txt")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("XEVQOR-SHIELD-"), 500), 0600); err != nil {
+		t.Fatal(err)
+	}
+	vComp := filepath.Join(tmp, "comp.xqr")
+	resComp, err := EncryptArchive(EncryptOptions{
+		OuterFiles:    []InputFile{{DiskPath: src, RelPath: "note.txt", Size: 7000}},
+		OutputPath:    vComp,
+		Compress:      true,
+		EccEnabled:    true,
+		OuterPassword: "outer-pass-shield",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resComp.EffectiveBucket != 65536 || resComp.VaultSize%65536 != 0 {
+		t.Fatalf("expected 64KB auto-pad, got bucket=%d size=%d", resComp.EffectiveBucket, resComp.VaultSize)
+	}
+	vDecoy := filepath.Join(tmp, "decoy.xqr")
+	resDecoy, err := EncryptArchive(EncryptOptions{
+		OuterFiles:     []InputFile{{DiskPath: src, RelPath: "note.txt", Size: 7000}},
+		HiddenFiles:    []InputFile{{DiskPath: src, RelPath: "secret.txt", Size: 7000}},
+		OutputPath:     vDecoy,
+		Compress:       false,
+		EccEnabled:     true,
+		OuterPassword:  "outer-pass-shield",
+		HiddenPassword: "hidden-pass-shield",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resDecoy.EffectiveBucket != HiddenAlign || resDecoy.VaultSize%HiddenAlign != 0 {
+		t.Fatalf("expected 1MB auto-pad for decoy, got bucket=%d size=%d", resDecoy.EffectiveBucket, resDecoy.VaultSize)
+	}
+	var s1, s2 [16]byte
+	badMode, _ := BuildHeader(9, 1, false, false, s1, s2)
+	if _, err := ParseHeader(badMode); err == nil {
+		t.Fatal("expected error for invalid modeCode")
+	}
+	badKdf, _ := BuildHeader(1, 9, false, false, s1, s2)
+	if _, err := ParseHeader(badKdf); err == nil {
+		t.Fatal("expected error for invalid kdfCode")
+	}
+}
+
+func TestSealedSenderV2Canonical(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privStr := "xqrsigsk1_" + b64u.EncodeToString(priv.Seed())
+	var hdr [48]byte
+	copy(hdr[:], "XQR2\x02TESTHDR012345678901234567890123456789")
+	sz := int64(42)
+	m := &Manifest{
+		Fmt: "XQR2", Mode: "bundle", Compressed: false, Sha256: strings.Repeat("a", 64),
+		TotalSize: &sz, OrigTotalSize: &sz,
+		Index: []ManifestEntry{{Path: "a<b&c>.txt", Offset: 0, Size: 42, Sha256: strings.Repeat("b", 64)}},
+	}
+	if err := SignManifest(privStr, hdr, m); err != nil {
+		t.Fatal(err)
+	}
+	t2, err := BuildSenderTranscriptV2(hdr, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(t2)
+	if !strings.HasPrefix(s, "XEVQOR-ED25519-SEALED-SENDER-V2") || strings.Contains(s, "sigPub") || !strings.Contains(s, `"a<b&c>.txt"`) {
+		t.Fatalf("unexpected canonical transcript: %s", s)
+	}
+	ok, _, err := VerifyManifest(hdr, m)
+	if err != nil || !ok {
+		t.Fatalf("verify V2 failed: ok=%v err=%v", ok, err)
+	}
+	m.Index[0].Path = "tampered.txt"
+	if ok2, _, _ := VerifyManifest(hdr, m); ok2 {
+		t.Fatal("expected tampered manifest path to fail V2 verification")
+	}
 }
