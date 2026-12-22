@@ -12,7 +12,10 @@ import (
 	"sync"
 	"unicode"
 
+	"encoding/base64"
 	"github.com/xevqor/xqr-cli/internal/xqr2"
+	"io"
+	"math"
 )
 
 type stringList []string
@@ -39,7 +42,11 @@ func isValidKeyToken(tok, expectedPrefix string) bool {
 		_, _, err := xqr2.ParseX25519Priv(tok)
 		return err == nil
 	case "xqrsigpk1_", "xqrsigsk1_":
-		return len(tok) == len(expectedPrefix)+43
+		if len(tok) != len(expectedPrefix)+43 {
+			return false
+		}
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(tok[len(expectedPrefix):])
+		return err == nil && len(raw) == 32
 	default:
 		return len(tok) > len(expectedPrefix)
 	}
@@ -56,9 +63,20 @@ func resolveKeyValue(val, expectedPrefix string) (string, error) {
 	if strings.HasPrefix(clean, expectedPrefix) {
 		return "", fmt.Errorf("malformed %s* key value", expectedPrefix)
 	}
-	raw, err := os.ReadFile(clean)
+	const maxKeyBytes = 1 << 20
+	kf, err := os.Open(clean)
 	if err != nil {
 		return "", fmt.Errorf("cannot read key %q: %w", clean, err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(kf, maxKeyBytes+1))
+	_ = kf.Close()
+	if err != nil {
+		xqr2.Zeroize(raw)
+		return "", fmt.Errorf("cannot read key %q: %w", clean, err)
+	}
+	if len(raw) > maxKeyBytes {
+		xqr2.Zeroize(raw)
+		return "", fmt.Errorf("key file %q exceeds %d bytes limit", clean, maxKeyBytes)
 	}
 	defer xqr2.Zeroize(raw)
 	allowComments := expectedPrefix == "xqrpk1_" || expectedPrefix == "xqrsigpk1_"
@@ -168,6 +186,7 @@ func parseByteSize(s string) (int64, error) {
 		return 0, nil
 	}
 	var mult int64 = 1
+	hasSuf := false
 	for _, suf := range []struct {
 		k string
 		m int64
@@ -177,13 +196,16 @@ func parseByteSize(s string) (int64, error) {
 		{"KB", 1024}, {"K", 1024}, {"B", 1},
 	} {
 		if strings.HasSuffix(t, suf.k) {
-			mult = suf.m
+			mult, hasSuf = suf.m, true
 			t = strings.TrimSuffix(t, suf.k)
 			break
 		}
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
-	if err != nil || n < 0 {
+	if strings.HasPrefix(t, "+") || strings.HasPrefix(t, "-") {
+		return 0, fmt.Errorf("invalid byte size %q (use e.g. 100M, 500M, 1G)", s)
+	}
+	n, err := strconv.ParseInt(t, 10, 64)
+	if err != nil || n < 0 || (hasSuf && n == 0) || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid byte size %q (use e.g. 100M, 500M, 1G)", s)
 	}
 	return n * mult, nil
@@ -280,4 +302,25 @@ func validateKeyfilePath(path string) error {
 		return fmt.Errorf("cannot read keyfile %q: %w", path, err)
 	}
 	return f.Close()
+}
+
+func safeTerm(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case (r >= 0x2028 && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f || r == 0x061c:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

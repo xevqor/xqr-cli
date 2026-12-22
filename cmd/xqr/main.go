@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.0.12 (XQR2)"
+const cliVersion = "xqr 2.1.2 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -178,6 +178,9 @@ func cmdEnc(rawArgs []string) error {
 	if len(targets) == 0 {
 		return errors.New("specify at least one file or folder to encrypt")
 	}
+	if len(hiddenPaths) > 0 && !noEcc {
+		return errors.New("hidden decoy volume cannot use RS-ECC (syndromes at 1 MB alignment leak decoy); pass --no-ecc")
+	}
 	if outPath != "" {
 		outClean := filepath.Clean(outPath)
 		outInfo, outErr := os.Stat(outClean)
@@ -270,6 +273,11 @@ func cmdEnc(rawArgs []string) error {
 			return errors.New("hidden password must differ from outer password")
 		}
 	}
+	var hiddenModeCode byte
+	if len(hiddenFiles) > 0 && len(resolvedRecips) > 0 && !usePass {
+		hiddenModeCode = 3
+		fmt.Fprintln(os.Stderr, "Note: hidden volume uses Hybrid mode (X25519 + Hidden Password)")
+	}
 	var kdfCode byte = 1
 	if maxKdf {
 		kdfCode = 2
@@ -280,6 +288,7 @@ func cmdEnc(rawArgs []string) error {
 		OutputPath:     outPath,
 		Overwrite:      force,
 		ModeCode:       0,
+		HiddenModeCode: hiddenModeCode,
 		KdfCode:        kdfCode,
 		Compress:       !noZip,
 		EccEnabled:     !noEcc,
@@ -299,7 +308,7 @@ func cmdEnc(rawArgs []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "\r%60s\r", "")
-	fmt.Printf("Locked -> %s (%s)\n", res.OutputPath, formatBytes(res.VaultSize))
+	fmt.Printf("Locked -> %s (%s)\n", safeTerm(res.OutputPath), formatBytes(res.VaultSize))
 	if res.AutoPadReason != "" {
 		fmt.Printf("Padding: %s\n", res.AutoPadReason)
 	}
@@ -375,25 +384,23 @@ func cmdDec(rawArgs []string) error {
 	}
 
 	pass := os.Getenv("XQR_PASS")
-	if probeHidden && os.Getenv("XQR_HIDDEN_PASS") != "" {
+	if probeHidden {
 		pass = os.Getenv("XQR_HIDDEN_PASS")
 	}
-	if pass == "" {
-		if hdr.ModeCode == 2 && !probeHidden {
-			if privKey == "" {
-				return errors.New("this vault requires an X25519 private key (-i <key>)")
-			}
-		} else if hdr.ModeCode == 3 && privKey == "" && !probeHidden {
-			return errors.New("hybrid vault requires both -i <key> and passphrase")
-		} else {
-			label := "Password"
-			if probeHidden {
-				label = "Hidden password"
-			}
-			pass, err = readSecretPrompt(label, false)
-			if err != nil {
-				return err
-			}
+	if !probeHidden && hdr.ModeCode == 2 && privKey == "" {
+		return errors.New("this vault requires an X25519 private key (-i <key>)")
+	}
+	if !probeHidden && hdr.ModeCode == 3 && privKey == "" {
+		return errors.New("hybrid vault requires both -i <key> and passphrase")
+	}
+	if pass == "" && (probeHidden || hdr.ModeCode != 2) {
+		label := "Password"
+		if probeHidden {
+			label = "Hidden password"
+		}
+		pass, err = readSecretPrompt(label, false)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -419,12 +426,14 @@ func cmdDec(rawArgs []string) error {
 	fmt.Fprintf(os.Stderr, "\r%60s\r", "")
 	fmt.Printf("Unlocked [%s] -> %d file(s), SHA-256 OK\n", res.VolumeKind, len(res.OutputFiles))
 	for _, wf := range res.OutputFiles {
-		fmt.Printf("  -> %s\n", wf)
+		fmt.Printf("  -> %s\n", safeTerm(wf))
 	}
 	if res.Signed {
-		status := "Signed by " + res.SignerPub
+		status := "Signed by " + safeTerm(safeTerm(res.SignerPub))
 		if res.TrustedMatch != nil && *res.TrustedMatch {
 			status += " [TRUSTED MATCH]"
+		} else if trustedPub == "" {
+			status += " (unpinned; pass -t to verify trusted key)"
 		}
 		fmt.Println(status)
 	}
@@ -489,17 +498,17 @@ func cmdInfo(rawArgs []string) error {
 		return err
 	}
 	pass := os.Getenv("XQR_PASS")
-	if probeHidden && os.Getenv("XQR_HIDDEN_PASS") != "" {
+	if probeHidden {
 		pass = os.Getenv("XQR_HIDDEN_PASS")
 	}
-	if (unlock || probeHidden) && pass == "" {
-		if hdr.ModeCode == 2 && !probeHidden {
-			if privKey == "" {
-				return errors.New("this vault requires an X25519 private key (-i <key>)")
-			}
-		} else if hdr.ModeCode == 3 && privKey == "" && !probeHidden {
+	if unlock || probeHidden {
+		if !probeHidden && hdr.ModeCode == 2 && privKey == "" {
+			return errors.New("this vault requires an X25519 private key (-i <key>)")
+		}
+		if !probeHidden && hdr.ModeCode == 3 && privKey == "" {
 			return errors.New("hybrid vault requires both -i <key> and passphrase")
-		} else {
+		}
+		if pass == "" && (probeHidden || hdr.ModeCode != 2) {
 			label := "Password"
 			if probeHidden {
 				label = "Hidden password"
@@ -514,7 +523,7 @@ func cmdInfo(rawArgs []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Archive : %s (%s)\n", archivePath, formatBytes(res.FileSize))
+	fmt.Printf("Archive : %s (%s)\n", safeTerm(archivePath), formatBytes(res.FileSize))
 	fmt.Printf("Format  : XQR2 (v%d) | Mode: %s\n", res.Header.Ver, modeLabel(res.Header.ModeCode))
 	fmt.Printf("Security: PBKDF2-SHA512 (%d iter) | RS-ECC: %v | Zip: %v\n", res.Header.Iterations, res.Header.EccEnabled, res.Header.Compressed)
 	if res.RepairedBytes > 0 {
@@ -522,19 +531,22 @@ func cmdInfo(rawArgs []string) error {
 	}
 	if !res.Unlocked {
 		fmt.Println("Manifest: Locked (pass -u or -i to inspect contents)")
+		if trustedPub != "" {
+			return errors.New("trusted signer (-t) cannot be verified while manifest is locked (pass -u or -i)")
+		}
 		return nil
 	}
 	fmt.Printf("Volume  : %s (%s)\n", res.VolumeKind, res.Meta.Mode)
 	if res.Meta.Mode == "single" && res.Meta.OrigSize != nil {
-		fmt.Printf("Content : %s (%s)\n", res.Meta.Name, formatBytes(*res.Meta.OrigSize))
+		fmt.Printf("Content : %s (%s)\n", safeTerm(res.Meta.Name), formatBytes(*res.Meta.OrigSize))
 	} else if res.Meta.Count != nil && res.Meta.OrigTotalSize != nil {
 		fmt.Printf("Content : %d files (%s)\n", *res.Meta.Count, formatBytes(*res.Meta.OrigTotalSize))
 	}
 	if res.Signed {
 		if trustedPub == "" {
-			fmt.Printf("Signer  : %s (unpinned; pass -t to verify trusted key)\n", res.SignerPub)
+			fmt.Printf("Signer  : %s (unpinned; pass -t to verify trusted key)\n", safeTerm(res.SignerPub))
 		} else {
-			fmt.Printf("Signer  : %s\n", res.SignerPub)
+			fmt.Printf("Signer  : %s\n", safeTerm(res.SignerPub))
 		}
 	}
 	if trustedPub != "" {
@@ -580,11 +592,12 @@ func cmdKey(rawArgs []string) error {
 		return err
 	}
 	if outPath != "" {
-		flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
 		if force {
-			flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+			if err := os.Remove(outPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
-		kf, err := os.OpenFile(outPath, flags, 0600)
+		kf, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return fmt.Errorf("key file %q already exists (refusing to overwrite; pass -f to force)", outPath)
@@ -595,16 +608,18 @@ func cmdKey(rawArgs []string) error {
 		defer xqr2.Zeroize(body)
 		if _, err := kf.Write(body); err != nil {
 			_ = kf.Close()
+			_ = os.Remove(outPath)
 			return err
 		}
 		if err := kf.Sync(); err != nil {
 			_ = kf.Close()
+			_ = os.Remove(outPath)
 			return err
 		}
 		if err := kf.Close(); err != nil {
 			return err
 		}
-		fmt.Printf("Saved %s key -> %s\nPublic key: %s\n", label, outPath, pub)
+		fmt.Printf("Saved %s key -> %s\nPublic key: %s\n", label, safeTerm(outPath), safeTerm(pub))
 		return nil
 	}
 	fmt.Printf("# %s key (XQR2)\nPublic: %s\nSecret: %s\n", label, pub, priv)

@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-var b64u = base64.RawURLEncoding
+var b64u = base64.RawURLEncoding.Strict()
 
 func ParseX25519Pub(s string) (*ecdh.PublicKey, []byte, error) {
 	s = strings.TrimSpace(s)
@@ -57,6 +57,7 @@ func GenerateEd25519Pair() (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	defer Zeroize(priv)
 	seed := priv.Seed()
 	defer Zeroize(seed)
 	return "xqrsigpk1_" + b64u.EncodeToString(pub), "xqrsigsk1_" + b64u.EncodeToString(seed), nil

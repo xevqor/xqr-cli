@@ -5,8 +5,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 )
 
@@ -54,6 +56,9 @@ func BuildSenderTranscript(hdr48 [48]byte, payloadSha256 string) []byte {
 }
 
 func CanonicalizeManifest(m *Manifest) ([]byte, error) {
+	if m == nil {
+		return nil, errors.New("nil manifest")
+	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -72,7 +77,7 @@ func CanonicalizeManifest(m *Manifest) ([]byte, error) {
 	if err := enc.Encode(obj); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	return unescapeLineSeps(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
 }
 
 func BuildSenderTranscriptV2(hdr48 [48]byte, m *Manifest) ([]byte, error) {
@@ -80,7 +85,7 @@ func BuildSenderTranscriptV2(hdr48 [48]byte, m *Manifest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(canon) < 0 || len(canon) > 1<<20 {
+	if len(canon) > 1<<20 {
 		return nil, errors.New("manifest transcript exceeds maximum size")
 	}
 	prefix := "XEVQOR-ED25519-SEALED-SENDER-V2"
@@ -135,13 +140,14 @@ func VerifyManifest(hdr48 [48]byte, m *Manifest) (bool, string, error) {
 	if err != nil || len(sigBytes) != 64 {
 		return false, "", errors.New("invalid ed25519 signature length")
 	}
+	canonPub := "xqrsigpk1_" + b64u.EncodeToString(pubRaw)
 	pub := ed25519.PublicKey(pubRaw)
 	t2, err := BuildSenderTranscriptV2(hdr48, m)
 	if err == nil && ed25519.Verify(pub, t2, sigBytes) {
-		return true, m.SigPub, nil
+		return true, canonPub, nil
 	}
 	if ed25519.Verify(pub, BuildSenderTranscript(hdr48, m.Sha256), sigBytes) {
-		return true, m.SigPub, nil
+		return true, canonPub, nil
 	}
 	return false, "", errors.New("ed25519 sender signature verification failed")
 }
@@ -171,12 +177,30 @@ func UnpackFixedMetadata(plain []byte) (*Manifest, error) {
 	if n < 2 || n+2 > V2MetaFixedLen {
 		return nil, errors.New("corrupted meta length")
 	}
-	var m Manifest
-	if err := json.Unmarshal(plain[2:2+n], &m); err != nil {
+	raw := plain[2 : 2+n]
+	top, err := checkStrictObj(raw, manifestKeys)
+	if err != nil {
 		return nil, err
 	}
-	if m.Fmt != "XQR2" {
-		return nil, errors.New("invalid XQR2 metadata")
+	if ir, ok := top["index"]; ok && string(bytes.TrimSpace(ir)) != "null" {
+		var items []json.RawMessage
+		if err := json.Unmarshal(ir, &items); err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			if _, err := checkStrictObj(it, entryKeys); err != nil {
+				return nil, err
+			}
+		}
+	}
+	var m Manifest
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	if err := validateManifest(&m); err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
@@ -189,4 +213,95 @@ func MakeChunkAad(prefix string, index uint32, isLast bool) []byte {
 		out[len(prefix)+4] = 1
 	}
 	return out
+}
+
+var manifestKeys = map[string]bool{
+	"fmt": true, "mode": true, "name": true, "size": true, "origSize": true,
+	"count": true, "totalSize": true, "origTotalSize": true, "compressed": true,
+	"sha256": true, "index": true, "sigPub": true, "sig": true,
+}
+var entryKeys = map[string]bool{"p": true, "o": true, "s": true, "h": true}
+
+func isValidHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func validateManifest(m *Manifest) error {
+	if m.Fmt != "XQR2" || (m.Mode != "single" && m.Mode != "bundle") {
+		return errors.New("invalid XQR2 metadata")
+	}
+	for _, v := range []*int64{m.Size, m.OrigSize, m.TotalSize, m.OrigTotalSize} {
+		if v != nil && *v < 0 {
+			return errors.New("negative manifest size")
+		}
+	}
+	if m.Count != nil && *m.Count <= 0 {
+		return errors.New("invalid manifest count")
+	}
+	if m.Sha256 != "" && !isValidHex64(m.Sha256) {
+		return errors.New("invalid manifest sha256")
+	}
+	for _, e := range m.Index {
+		if e.Offset < 0 || e.Size < 0 || (e.Sha256 != "" && !isValidHex64(e.Sha256)) {
+			return errors.New("invalid manifest index entry")
+		}
+	}
+	return nil
+}
+
+func unescapeLineSeps(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\\' && i+1 < len(b) {
+			if b[i+1] == '\\' {
+				out = append(out, '\\', '\\')
+				i++
+				continue
+			}
+			if i+6 <= len(b) && b[i+1] == 'u' && string(b[i+2:i+5]) == "202" && (b[i+5] == '8' || b[i+5] == '9') {
+				out = append(out, 0xe2, 0x80, 0xa8+(b[i+5]-'8'))
+				i += 5
+				continue
+			}
+		}
+		out = append(out, b[i])
+	}
+	return out
+}
+
+func checkStrictObj(b []byte, allowed map[string]bool) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("invalid JSON object")
+	}
+	out := make(map[string]json.RawMessage)
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		k, ok := kt.(string)
+		if !ok || !allowed[k] {
+			return nil, errors.New("unexpected manifest key")
+		}
+		if _, dup := out[k]; dup {
+			return nil, errors.New("duplicate manifest key")
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		out[k] = raw
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, errors.New("unterminated JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing manifest data")
+	}
+	return out, nil
 }

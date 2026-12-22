@@ -86,3 +86,35 @@ func TestCommandFailFastBeforePrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestV212CliGuards(t *testing.T) {
+	for _, bad := range []string{"-1M", "+1M", "0M", "99999999999G"} {
+		if _, err := parseByteSize(bad); err == nil {
+			t.Fatalf("V-06: expected reject for %s", bad)
+		}
+	}
+	if got := safeTerm("a\nb\x1b[31m\u202ec"); strings.ContainsAny(got, "\n\x1b\u202e") {
+		t.Fatalf("V-05: control/bidi leaked: %q", got)
+	}
+	if isValidKeyToken("xqrsigpk1_"+strings.Repeat("!", 43), "xqrsigpk1_") {
+		t.Fatal("V-08: invalid base64 accepted")
+	}
+	tmp := t.TempDir()
+	big := filepath.Join(tmp, "big.key")
+	_ = os.WriteFile(big, make([]byte, (1<<20)+10), 0600)
+	if _, err := resolveKeyValue(big, "xqrpk1_"); err == nil {
+		t.Fatal("V-08: oversized keyfile accepted")
+	}
+	target := filepath.Join(tmp, "victim.txt")
+	_ = os.WriteFile(target, []byte("keep"), 0600)
+	link := filepath.Join(tmp, "link.key")
+	if err := os.Symlink(target, link); err == nil {
+		if err := cmdKey([]string{"-o", link, "-f"}); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := os.ReadFile(target)
+		if string(got) != "keep" {
+			t.Fatal("V-14: cmdKey -f overwrote symlink target")
+		}
+	}
+}

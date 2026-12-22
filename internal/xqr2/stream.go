@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -356,13 +357,16 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 	compAutoSkipped := false
 	if effectiveComp && uncompTotal > 4096 {
 		pr, pw := io.Pipe()
+		sampleDone := make(chan struct{})
 		go func() {
+			defer close(sampleDone)
 			err := streamRawEntries(entries, pw)
 			_ = pw.CloseWithError(err)
 		}()
 		sample := make([]byte, 65536)
 		nSample, err := io.ReadFull(pr, sample)
 		_ = pr.Close()
+		<-sampleDone
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 			Zeroize(sample)
 			return nil, err
@@ -373,8 +377,15 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 			Zeroize(sample)
 			return nil, err
 		}
-		_, _ = fw.Write(sample[:nSample])
-		_ = fw.Close()
+		_, wErr := fw.Write(sample[:nSample])
+		cErr := fw.Close()
+		if wErr != nil || cErr != nil {
+			Zeroize(sample)
+			if wErr != nil {
+				return nil, wErr
+			}
+			return nil, cErr
+		}
 		Zeroize(sample)
 		if compSample.Len() >= (nSample*97)/100 {
 			effectiveComp = false
@@ -463,13 +474,22 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 	return vs, nil
 }
 
+type joinedPipeReader struct {
+	*io.PipeReader
+	done chan struct{}
+}
+
+func (j *joinedPipeReader) Close() error { err := j.PipeReader.Close(); <-j.done; return err }
+
 func (vs *volumeSource) openStream() (io.ReadCloser, error) {
 	if vs.effectiveComp {
 		if vs.compMemBuf != nil {
 			return io.NopCloser(bytes.NewReader(vs.compMemBuf)), nil
 		}
 		pr, pw := io.Pipe()
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			fw, err := flate.NewWriter(pw, flate.DefaultCompression)
 			if err != nil {
 				_ = pw.CloseWithError(err)
@@ -482,14 +502,16 @@ func (vs *volumeSource) openStream() (io.ReadCloser, error) {
 			}
 			_ = pw.CloseWithError(fw.Close())
 		}()
-		return pr, nil
+		return &joinedPipeReader{PipeReader: pr, done: done}, nil
 	}
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		err := streamRawEntries(vs.entries, pw)
 		_ = pw.CloseWithError(err)
 	}()
-	return pr, nil
+	return &joinedPipeReader{PipeReader: pr, done: done}, nil
 }
 
 func encryptVolumeStream(vs *volumeSource, metaKey, dataKey []byte, metaAad, chunkPrefix string, eccEnabled bool, out io.Writer, stage string, cb func(string, int64, int64)) (int64, error) {
@@ -623,8 +645,14 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 			opts.ModeCode = 1
 		}
 	}
+	if decoy && opts.EccEnabled {
+		return nil, errors.New("hidden decoy volume cannot use RS-ECC (syndromes at 1 MB alignment leak decoy); pass --no-ecc")
+	}
 	if decoy && opts.HiddenModeCode == 0 {
 		opts.HiddenModeCode = opts.ModeCode
+	}
+	if decoy && opts.HiddenModeCode == 2 && opts.HiddenPassword != "" {
+		return nil, errors.New("hidden mode 2 (X25519-only) cannot use a hidden password; use mode 3 (hybrid)")
 	}
 	if opts.KdfCode == 0 {
 		opts.KdfCode = 1
@@ -662,12 +690,11 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 	actualComp := outerSource.effectiveComp
 	var hiddenSource *volumeSource
 	if decoy {
-		hiddenSource, err = prepareVolumeSource(opts.HiddenFiles, actualComp)
+		hiddenSource, err = prepareVolumeSource(opts.HiddenFiles, opts.Compress)
 		if err != nil {
 			return nil, err
 		}
 		defer hiddenSource.cleanup()
-		actualComp = hiddenSource.effectiveComp
 	}
 
 	hdr48, err := BuildHeader(opts.ModeCode, opts.KdfCode, actualComp, opts.EccEnabled, outerSalt, hiddenSalt)
@@ -911,62 +938,65 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 		metaDiskLen = int64(RsEncodedLen(12 + V2MetaCipherLen))
 	}
 
-	outerKr, repKr, err := readDiskBlockAt(f, fileSize, afterHdrOff, V2KeyringLen, hdr.EccEnabled)
-	if err != nil {
-		return nil, err
+	outerKr, repKr, outerErr := readDiskBlockAt(f, fileSize, afterHdrOff, V2KeyringLen, hdr.EccEnabled)
+	if outerErr != nil && (!probeHidden || (password == "" && strings.TrimSpace(privKeyStr) == "")) {
+		return nil, outerErr
 	}
-	repaired += repKr
-
-	if fek, err := UnwrapKeyring(outerKr, hdr.ModeCode, hdr.OuterSalt[:], hdr.Iterations, password, kfDigest, privKeyStr, "OUT", hdr.Raw48); err == nil {
-		defer Zeroize(fek)
-		metaKey, dataKey, err := ExpandFekKeys(fek, hdr.OuterSalt[:])
-		if err != nil {
-			return nil, err
+	if outerErr == nil {
+		repaired += repKr
+	}
+	if outerErr == nil {
+		if fek, err := UnwrapKeyring(outerKr, hdr.ModeCode, hdr.OuterSalt[:], hdr.Iterations, password, kfDigest, privKeyStr, "OUT", hdr.Raw48); err == nil {
+			defer Zeroize(fek)
+			metaKey, dataKey, err := ExpandFekKeys(fek, hdr.OuterSalt[:])
+			if err != nil {
+				return nil, err
+			}
+			metaBlk, repMeta, err := readDiskBlockAt(f, fileSize, afterHdrOff+krDiskLen, 12+V2MetaCipherLen, hdr.EccEnabled)
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				return nil, err
+			}
+			plainMeta, err := gcmOpen(metaKey, metaBlk[:12], metaBlk[12:], []byte("XQR2:OUTER-META"))
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				return nil, err
+			}
+			meta, err := UnpackFixedMetadata(plainMeta)
+			Zeroize(plainMeta)
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				return nil, err
+			}
+			signed, sigPub, err := VerifyManifest(hdr.Raw48, meta)
+			if err != nil {
+				Zeroize(metaKey)
+				Zeroize(dataKey)
+				return nil, err
+			}
+			var trustedMatch *bool
+			if signed && strings.TrimSpace(trustedSigner) != "" {
+				m := strings.TrimSpace(trustedSigner) == sigPub
+				trustedMatch = &m
+			}
+			return &unlockedVolume{
+				hdr:           hdr,
+				volumeKind:    "OUTER",
+				meta:          meta,
+				metaKey:       metaKey,
+				dataKey:       dataKey,
+				chunkOffset:   afterHdrOff + krDiskLen + metaDiskLen,
+				chunkPrefix:   "XQR2:OUT:",
+				compressed:    meta.Compressed,
+				signed:        signed,
+				signerPub:     sigPub,
+				trustedMatch:  trustedMatch,
+				repairedBytes: repaired + repMeta,
+			}, nil
 		}
-		metaBlk, repMeta, err := readDiskBlockAt(f, fileSize, afterHdrOff+krDiskLen, 12+V2MetaCipherLen, hdr.EccEnabled)
-		if err != nil {
-			Zeroize(metaKey)
-			Zeroize(dataKey)
-			return nil, err
-		}
-		plainMeta, err := gcmOpen(metaKey, metaBlk[:12], metaBlk[12:], []byte("XQR2:OUTER-META"))
-		if err != nil {
-			Zeroize(metaKey)
-			Zeroize(dataKey)
-			return nil, err
-		}
-		meta, err := UnpackFixedMetadata(plainMeta)
-		Zeroize(plainMeta)
-		if err != nil {
-			Zeroize(metaKey)
-			Zeroize(dataKey)
-			return nil, err
-		}
-		signed, sigPub, err := VerifyManifest(hdr.Raw48, meta)
-		if err != nil {
-			Zeroize(metaKey)
-			Zeroize(dataKey)
-			return nil, err
-		}
-		var trustedMatch *bool
-		if signed && strings.TrimSpace(trustedSigner) != "" {
-			m := strings.TrimSpace(trustedSigner) == sigPub
-			trustedMatch = &m
-		}
-		return &unlockedVolume{
-			hdr:           hdr,
-			volumeKind:    "OUTER",
-			meta:          meta,
-			metaKey:       metaKey,
-			dataKey:       dataKey,
-			chunkOffset:   afterHdrOff + krDiskLen + metaDiskLen,
-			chunkPrefix:   "XQR2:OUT:",
-			compressed:    meta.Compressed,
-			signed:        signed,
-			signerPub:     sigPub,
-			trustedMatch:  trustedMatch,
-			repairedBytes: repaired + repMeta,
-		}, nil
 	}
 
 	if probeHidden && (password != "" || strings.TrimSpace(privKeyStr) != "") {
@@ -981,7 +1011,11 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 		var privKey *ecdh.PrivateKey
 		var pkR32 []byte
 		if strings.TrimSpace(privKeyStr) != "" {
-			privKey, pkR32, _ = ParseX25519Priv(privKeyStr)
+			var pErr error
+			privKey, pkR32, pErr = ParseX25519Priv(privKeyStr)
+			if pErr != nil {
+				return nil, pErr
+			}
 		}
 
 		maxPos := fileSize - (krDiskLen + metaDiskLen)
@@ -990,12 +1024,14 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 			if err != nil {
 				continue
 			}
+			if len(hKr) < V2KeyringLen {
+				continue
+			}
 			var hFek []byte
 			if privKey != nil {
 				if hidPassKek != nil {
 					hFek = unwrapX25519Slots(hKr, privKey, pkR32, hidPassKek, "HID", hdr.Raw48)
-				}
-				if hFek == nil {
+				} else {
 					hFek = unwrapX25519Slots(hKr, privKey, pkR32, nil, "HID", hdr.Raw48)
 				}
 			}
@@ -1054,9 +1090,12 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 				signed:        signed,
 				signerPub:     sigPub,
 				trustedMatch:  trustedMatch,
-				repairedBytes: repaired + hRepKr + hRepMeta,
+				repairedBytes: hRepKr + hRepMeta,
 			}, nil
 		}
+	}
+	if outerErr != nil {
+		return nil, outerErr
 	}
 	return nil, errors.New("decryption failed: invalid credentials or hidden probe disabled")
 }
@@ -1118,7 +1157,10 @@ type limitedWriter struct {
 }
 
 func (lw *limitedWriter) Write(p []byte) (int, error) {
-	if lw.max > 0 && lw.written+int64(len(p)) > lw.max {
+	if lw.max < 0 {
+		return 0, errors.New("invalid negative --max-size limit")
+	}
+	if lw.max > 0 && int64(len(p)) > lw.max-lw.written {
 		return 0, fmt.Errorf("actual output exceeds --max-size (%d bytes)", lw.max)
 	}
 	n, err := lw.w.Write(p)
@@ -1248,6 +1290,20 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		bReader = &boundedReader{r: flateReader, max: expectedUncomp}
 		plainStream = bReader
 	}
+	streamClosed := false
+	var joinedErr error
+	closeStream := func() error {
+		if !streamClosed {
+			streamClosed = true
+			if flateReader != nil {
+				_ = flateReader.Close()
+			}
+			_ = pr.Close()
+			joinedErr = <-decErrCh
+		}
+		return joinedErr
+	}
+	defer closeStream()
 
 	decHasher := sha256.New()
 	teeStream := io.TeeReader(plainStream, decHasher)
@@ -1293,20 +1349,20 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		lw := &limitedWriter{w: tmpOut, max: opts.MaxUncompressedSize}
 		_, copyErr := io.CopyBuffer(lw, teeStream, copyBuf)
 		Zeroize(copyBuf)
-		_ = tmpOut.Close()
-		if flateReader != nil {
-			_ = flateReader.Close()
-		}
-		_ = pr.Close()
-		if streamErr := <-decErrCh; streamErr != nil {
+		syncErr := tmpOut.Sync()
+		closeErr := tmpOut.Close()
+		streamErr := closeStream()
+		if streamErr != nil && !errors.Is(streamErr, io.ErrClosedPipe) {
 			_ = os.Remove(tmpOutPath)
 			UnregisterTempFile(tmpOutPath)
 			return nil, streamErr
 		}
-		if copyErr != nil {
-			_ = os.Remove(tmpOutPath)
-			UnregisterTempFile(tmpOutPath)
-			return nil, copyErr
+		for _, e := range []error{copyErr, syncErr, closeErr} {
+			if e != nil {
+				_ = os.Remove(tmpOutPath)
+				UnregisterTempFile(tmpOutPath)
+				return nil, e
+			}
 		}
 		if bReader != nil && bReader.read != expectedUncomp {
 			_ = os.Remove(tmpOutPath)
@@ -1327,8 +1383,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		UnregisterTempFile(tmpOutPath)
 		writtenFiles = append(writtenFiles, targetPath)
 	} else {
-		if uv.meta.Count == nil {
-			_ = pr.Close()
+		if uv.meta.Count == nil || *uv.meta.Count <= 0 {
 			return nil, errors.New("corrupted bundle count")
 		}
 		outDir := opts.OutputPath
@@ -1347,8 +1402,10 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				}
 			}
 			if !bundleOK {
-				for _, wf := range writtenFiles {
-					_ = os.Remove(wf)
+				if !opts.Overwrite {
+					for _, wf := range writtenFiles {
+						_ = os.Remove(wf)
+					}
 				}
 				for j := len(createdDirs) - 1; j >= 0; j-- {
 					_ = os.Remove(createdDirs[j])
@@ -1358,7 +1415,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		ensureDir := func(dir string) error {
 			var missing []string
 			for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
-				if _, err := os.Stat(cur); err == nil {
+				if _, err := os.Lstat(cur); err == nil {
 					break
 				}
 				missing = append(missing, cur)
@@ -1384,6 +1441,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			return nil, err
 		}
 		var totalBundleWritten int64
+		seenDst := make(map[string]bool)
 		copyBuf := make([]byte, ChunkSize)
 		defer Zeroize(copyBuf)
 
@@ -1410,11 +1468,19 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				return nil, err
 			}
 			fSize := binary.LittleEndian.Uint64(szBuf[:])
+			if fSize > math.MaxInt64 {
+				return nil, errors.New("bundle entry size overflows int64")
+			}
 			targetPath := filepath.Join(absRoot, filepath.FromSlash(relPath))
-			if !strings.HasPrefix(targetPath, absRoot+string(os.PathSeparator)) && targetPath != absRoot {
-				_ = pr.Close()
+			sep := string(os.PathSeparator)
+			if absRoot != sep && !strings.HasPrefix(targetPath, absRoot+sep) && targetPath != absRoot {
 				return nil, errors.New("blocked unsafe bundle path")
 			}
+			keyDst := strings.ToLower(targetPath)
+			if seenDst[keyDst] {
+				return nil, fmt.Errorf("duplicate bundle entry %q", relPath)
+			}
+			seenDst[keyDst] = true
 			if filepath.Clean(targetPath) == filepath.Clean(opts.ArchivePath) {
 				_ = pr.Close()
 				return nil, fmt.Errorf("bundle entry %q cannot overwrite input archive", targetPath)
@@ -1442,12 +1508,22 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			RegisterTempFile(tmpPath)
 			lw := &limitedWriter{w: tmpF, written: totalBundleWritten, max: opts.MaxUncompressedSize}
 			nCopied, copyErr := io.CopyBuffer(lw, io.LimitReader(teeStream, int64(fSize)), copyBuf)
-			_ = tmpF.Close()
+			syncErr := tmpF.Sync()
+			closeErr := tmpF.Close()
 			if copyErr != nil {
 				_ = os.Remove(tmpPath)
 				UnregisterTempFile(tmpPath)
-				_ = pr.Close()
+				if sErr := closeStream(); sErr != nil && !errors.Is(sErr, io.ErrClosedPipe) {
+					return nil, sErr
+				}
 				return nil, copyErr
+			}
+			for _, e := range []error{syncErr, closeErr} {
+				if e != nil {
+					_ = os.Remove(tmpPath)
+					UnregisterTempFile(tmpPath)
+					return nil, e
+				}
 			}
 			if uint64(nCopied) != fSize {
 				_ = os.Remove(tmpPath)
@@ -1462,11 +1538,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			_ = pr.Close()
 			return nil, err
 		}
-		if flateReader != nil {
-			_ = flateReader.Close()
-		}
-		_ = pr.Close()
-		if streamErr := <-decErrCh; streamErr != nil {
+		if streamErr := closeStream(); streamErr != nil {
 			return nil, streamErr
 		}
 		if bReader != nil && bReader.read != expectedUncomp {

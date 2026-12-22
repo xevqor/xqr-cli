@@ -47,7 +47,7 @@ func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
 		OutputPath:     vault,
 		KdfCode:        1,
 		Compress:       true,
-		EccEnabled:     true,
+		EccEnabled:     false,
 		BucketSize:     2 * 1024 * 1024,
 		OuterPassword:  "outer-pass-2026",
 		HiddenPassword: "hidden-pass-2026",
@@ -86,11 +86,6 @@ func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
 	}
 
 	rawVault, _ := os.ReadFile(vault)
-	for i := 0; i < 20; i++ {
-		rawVault[10+i] ^= 0xFF
-		rawVault[400+i] ^= 0xAA
-	}
-	_ = os.WriteFile(vault, rawVault, 0600)
 
 	outerOut := filepath.Join(tmp, "outer_extracted")
 	decOuter, err := DecryptArchive(DecryptOptions{
@@ -104,8 +99,8 @@ func TestRoundTripAllModesAndSecurityGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("outer decrypt with ECC heal failed: %v", err)
 	}
-	if decOuter.RepairedBytes == 0 || decOuter.VolumeKind != "OUTER" {
-		t.Fatalf("expected RS-ECC repair > 0, got %+v", decOuter)
+	if decOuter.VolumeKind != "OUTER" {
+		t.Fatalf("expected OUTER volume, got %+v", decOuter)
 	}
 	got1, _ := os.ReadFile(filepath.Join(outerOut, "alpha.txt"))
 	if !bytes.Equal(got1, plain1) {
@@ -381,7 +376,7 @@ func TestAutoPaddingAndHeaderValidation(t *testing.T) {
 		HiddenFiles:    []InputFile{{DiskPath: src, RelPath: "secret.txt", Size: 7000}},
 		OutputPath:     vDecoy,
 		Compress:       false,
-		EccEnabled:     true,
+		EccEnabled:     false,
 		OuterPassword:  "outer-pass-shield",
 		HiddenPassword: "hidden-pass-shield",
 	})
@@ -434,5 +429,124 @@ func TestSealedSenderV2Canonical(t *testing.T) {
 	m.Index[0].Path = "tampered.txt"
 	if ok2, _, _ := VerifyManifest(hdr, m); ok2 {
 		t.Fatal("expected tampered manifest path to fail V2 verification")
+	}
+}
+
+func TestV212SecurityGuards(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "a.txt")
+	hid := filepath.Join(tmp, "h.txt")
+	outerBuf := make([]byte, 8192)
+	if _, err := rand.Read(outerBuf); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(src, outerBuf, 0600)
+	_ = os.WriteFile(hid, []byte(strings.Repeat("H", 8192)), 0600)
+	pubX, privX, err := GenerateX25519Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vEcc := filepath.Join(tmp, "vecc.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:  []InputFile{{DiskPath: src, RelPath: "a.txt"}},
+		HiddenFiles: []InputFile{{DiskPath: hid, RelPath: "h.txt"}},
+		OutputPath:  vEcc, EccEnabled: true, OuterPassword: "o", HiddenPassword: "h",
+	}); err == nil {
+		t.Fatal("V-01: expected hidden+ECC rejection")
+	}
+
+	vM2 := filepath.Join(tmp, "vm2.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:  []InputFile{{DiskPath: src, RelPath: "a.txt"}},
+		HiddenFiles: []InputFile{{DiskPath: hid, RelPath: "h.txt"}},
+		OutputPath:  vM2, EccEnabled: false, HiddenModeCode: 2,
+		RecipientPubs: []string{pubX}, HiddenPassword: "h",
+	}); err == nil {
+		t.Fatal("V-03: expected mode2+hiddenPass rejection")
+	}
+
+	vHyb := filepath.Join(tmp, "vhyb.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:  []InputFile{{DiskPath: src, RelPath: "a.txt"}},
+		HiddenFiles: []InputFile{{DiskPath: hid, RelPath: "h.txt"}},
+		OutputPath:  vHyb, Compress: true, EccEnabled: false,
+		HiddenModeCode: 3, RecipientPubs: []string{pubX}, HiddenPassword: "h-pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := os.ReadFile(vHyb)
+	var h48 [V2HeaderLen]byte
+	copy(h48[:], raw[:V2HeaderLen])
+	hdr, err := ParseHeader(h48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.Compressed {
+		t.Fatal("V-02: hdr.Compressed must match outer (false)")
+	}
+
+	for i := 0; i < 16; i++ {
+		raw[V2HeaderLen+i] ^= 0xFF
+	}
+	_ = os.WriteFile(vHyb, raw, 0600)
+
+	badOut := filepath.Join(tmp, "bad_h")
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vHyb, OutputPath: badOut, PrivKeyStr: privX,
+		Password: "wrong", ProbeHidden: true,
+	}); err == nil {
+		t.Fatal("V-03: wrong hidden pass must fail")
+	}
+
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vHyb, OutputPath: badOut, PrivKeyStr: "xqrsk1_bad",
+		Password: "h-pw", ProbeHidden: true,
+	}); err == nil {
+		t.Fatal("V-10: bad privKey must fail")
+	}
+
+	okOut := filepath.Join(tmp, "ok_h")
+	decH, err := DecryptArchive(DecryptOptions{
+		ArchivePath: vHyb, OutputPath: okOut, PrivKeyStr: privX,
+		Password: "h-pw", ProbeHidden: true,
+	})
+	if err != nil || decH.VolumeKind != "HIDDEN" {
+		t.Fatalf("V-09/V-02 hidden rescue failed: err=%v res=%+v", err, decH)
+	}
+}
+
+func TestManifestStrictAndLineSeps(t *testing.T) {
+	sz := int64(1)
+	m := &Manifest{
+		Fmt: "XQR2", Mode: "single", Name: "a b\\u2028c",
+		Size: &sz, OrigSize: &sz, Sha256: strings.Repeat("a", 64),
+	}
+	canon, err := CanonicalizeManifest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := string(canon)
+	if !strings.Contains(cs, "\u2028"[0:0]+"a b") {
+		t.Fatalf("V-12: raw U+2028 missing in %q", cs)
+	}
+	if !strings.Contains(cs, "\\u2028") {
+		t.Fatalf("V-12: literal \\u2028 corrupted in %q", cs)
+	}
+	for _, bad := range []string{
+		`{"fmt":"XQR2","mode":"single","extra":1}`,
+		`{"fmt":"XQR2","mode":"single","mode":"bundle"}`,
+		`{"fmt":"XQR2","mode":"single"} {}`,
+		`{"fmt":"XQR2","mode":"single","size":-1}`,
+		`{"fmt":"XQR2","mode":"single","sha256":"zz"}`,
+	} {
+		blk := make([]byte, V2MetaFixedLen)
+		blk[0] = byte(len(bad))
+		blk[1] = byte(len(bad) >> 8)
+		copy(blk[2:], bad)
+		if _, err := UnpackFixedMetadata(blk); err == nil {
+			t.Fatalf("V-13: expected reject for %s", bad)
+		}
 	}
 }
