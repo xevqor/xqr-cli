@@ -20,10 +20,14 @@ import (
 	"time"
 )
 
+type backupEntry struct{ bak, dst string }
+
 var (
 	activeTempMu    sync.Mutex
 	activeTempFiles = make(map[string]struct{})
 	activeTempDirs  []string
+	activeBackups   []backupEntry
+	activeBundleNew []string
 )
 
 func RegisterTempFile(path string) {
@@ -61,6 +65,8 @@ func UnregisterTempDir(d string) {
 	activeTempMu.Unlock()
 }
 
+func SyncParentDir(dir string) { syncParentDir(dir) }
+
 func syncParentDir(dir string) {
 	if runtime.GOOS == "windows" {
 		return
@@ -78,15 +84,107 @@ func CleanupTempFiles() {
 		ps = append(ps, k)
 	}
 	activeTempFiles = make(map[string]struct{})
+	ns := append([]string(nil), activeBundleNew...)
+	activeBundleNew = nil
+	bs := append([]backupEntry(nil), activeBackups...)
+	activeBackups = nil
 	ds := append([]string(nil), activeTempDirs...)
 	activeTempDirs = nil
 	activeTempMu.Unlock()
 	for _, k := range ps {
 		_ = os.Remove(k)
 	}
+	for i := len(ns) - 1; i >= 0; i-- {
+		_ = os.Remove(ns[i])
+	}
+	for i := len(bs) - 1; i >= 0; i-- {
+		if runtime.GOOS == "windows" {
+			_ = os.Remove(bs[i].dst)
+		}
+		_ = os.Rename(bs[i].bak, bs[i].dst)
+	}
 	for i := len(ds) - 1; i >= 0; i-- {
 		_ = os.Remove(ds[i])
 	}
+}
+
+func stageBackup(dst, bp string) error {
+	activeTempMu.Lock()
+	defer activeTempMu.Unlock()
+	if runtime.GOOS == "windows" {
+		_ = os.Remove(bp)
+	}
+	if err := os.Rename(dst, bp); err != nil {
+		delete(activeTempFiles, bp)
+		_ = os.Remove(bp)
+		return err
+	}
+	delete(activeTempFiles, bp)
+	activeBackups = append(activeBackups, backupEntry{bak: bp, dst: dst})
+	return nil
+}
+
+func commitStagedFile(tmp, dst string, hadBackup bool) error {
+	activeTempMu.Lock()
+	defer activeTempMu.Unlock()
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	delete(activeTempFiles, tmp)
+	if !hadBackup {
+		activeBundleNew = append(activeBundleNew, dst)
+	}
+	return nil
+}
+
+func claimBackup(bak string) bool {
+	activeTempMu.Lock()
+	defer activeTempMu.Unlock()
+	for i := len(activeBackups) - 1; i >= 0; i-- {
+		if activeBackups[i].bak == bak {
+			activeBackups = append(activeBackups[:i], activeBackups[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func claimBundleNew(dst string) bool {
+	activeTempMu.Lock()
+	defer activeTempMu.Unlock()
+	for i := len(activeBundleNew) - 1; i >= 0; i-- {
+		if activeBundleNew[i] == dst {
+			activeBundleNew = append(activeBundleNew[:i], activeBundleNew[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func ensureDirTracked(dir string, created *[]string) error {
+	var missing []string
+	for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
+		if _, err := os.Lstat(cur); err == nil {
+			break
+		}
+		missing = append(missing, cur)
+		if filepath.Dir(cur) == cur {
+			break
+		}
+	}
+	for j := len(missing) - 1; j >= 0; j-- {
+		if err := os.Mkdir(missing[j], 0700); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				if fi, le := os.Lstat(missing[j]); le == nil && fi.IsDir() {
+					continue
+				}
+			}
+			return err
+		}
+		RegisterTempDir(missing[j])
+		*created = append(*created, missing[j])
+	}
+	return nil
 }
 
 type InputFile struct {
@@ -133,7 +231,7 @@ type DecryptOptions struct {
 	OutputPath          string
 	Overwrite           bool
 	MaxUncompressedSize int64
-	MaxCompressedSize   int64
+	MaxCompressedSize   int64 // 0 = unlimited for library callers (CLI defaults to 4 GiB)
 	Password            string
 	KeyfilePath         string
 	PrivKeyStr          string
@@ -1457,9 +1555,9 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		}
 		bundleOK := false
 		type stagedBundleFile struct{ tmp, dst string }
-		type backupFile struct{ bak, dst string }
 		var staged []stagedBundleFile
-		var backups []backupFile
+		var backups []backupEntry
+		var newFiles []string
 		var createdDirs []string
 		defer func() {
 			for _, sf := range staged {
@@ -1468,18 +1566,22 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 					_ = os.Remove(sf.tmp)
 				}
 			}
-			if !bundleOK {
-				for _, wf := range writtenFiles {
-					_ = os.Remove(wf)
+			for j := len(newFiles) - 1; j >= 0; j-- {
+				if claimBundleNew(newFiles[j]) && !bundleOK {
+					_ = os.Remove(newFiles[j])
 				}
-				for j := len(backups) - 1; j >= 0; j-- {
+			}
+			for j := len(backups) - 1; j >= 0; j-- {
+				b := backups[j]
+				if !claimBackup(b.bak) {
+					continue
+				}
+				if !bundleOK {
 					if runtime.GOOS == "windows" {
-						_ = os.Remove(backups[j].dst)
+						_ = os.Remove(b.dst)
 					}
-					_ = os.Rename(backups[j].bak, backups[j].dst)
-				}
-			} else {
-				for _, b := range backups {
+					_ = os.Rename(b.bak, b.dst)
+				} else {
 					_ = os.Remove(b.bak)
 				}
 			}
@@ -1490,26 +1592,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				}
 			}
 		}()
-		ensureDir := func(dir string) error {
-			var missing []string
-			for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
-				if _, err := os.Lstat(cur); err == nil {
-					break
-				}
-				missing = append(missing, cur)
-				if filepath.Dir(cur) == cur {
-					break
-				}
-			}
-			for j := len(missing) - 1; j >= 0; j-- {
-				if err := os.Mkdir(missing[j], 0700); err != nil && !errors.Is(err, os.ErrExist) {
-					return err
-				}
-				RegisterTempDir(missing[j])
-				createdDirs = append(createdDirs, missing[j])
-			}
-			return nil
-		}
+		ensureDir := func(dir string) error { return ensureDirTracked(dir, &createdDirs) }
 		if err := ensureDir(outDir); err != nil {
 			_ = pr.Close()
 			return nil, err
@@ -1627,34 +1710,42 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
 			return nil, errors.New("internal bundle sha-256 parity mismatch")
 		}
+		if opts.Overwrite {
+			for _, sf := range staged {
+				if ds, le := os.Lstat(sf.dst); le == nil && ds.IsDir() {
+					return nil, fmt.Errorf("cannot overwrite directory %q", sf.dst)
+				}
+			}
+		}
 		syncDirs := make(map[string]bool)
 		for _, sf := range staged {
+			hadBackup := false
 			if opts.Overwrite {
-				if ds, lErr := os.Lstat(sf.dst); lErr == nil {
+				if ds, le := os.Lstat(sf.dst); le == nil {
 					if ds.IsDir() {
 						return nil, fmt.Errorf("cannot overwrite directory %q", sf.dst)
 					}
-					bf, bErr := os.CreateTemp(filepath.Dir(sf.dst), ".xqr-bak-*")
-					if bErr != nil {
-						return nil, bErr
+					bf, be := os.CreateTemp(filepath.Dir(sf.dst), ".xqr-bak-*")
+					if be != nil {
+						return nil, be
 					}
 					bp := bf.Name()
 					_ = bf.Close()
-					if runtime.GOOS == "windows" {
-						_ = os.Remove(bp)
+					RegisterTempFile(bp)
+					if re := stageBackup(sf.dst, bp); re != nil {
+						return nil, re
 					}
-					if rErr := os.Rename(sf.dst, bp); rErr != nil {
-						_ = os.Remove(bp)
-						return nil, rErr
-					}
-					backups = append(backups, backupFile{bak: bp, dst: sf.dst})
+					backups = append(backups, backupEntry{bak: bp, dst: sf.dst})
+					hadBackup = true
 				}
 			}
-			if err := os.Rename(sf.tmp, sf.dst); err != nil {
+			if err := commitStagedFile(sf.tmp, sf.dst, hadBackup); err != nil {
 				return nil, err
 			}
+			if !hadBackup {
+				newFiles = append(newFiles, sf.dst)
+			}
 			syncDirs[filepath.Dir(sf.dst)] = true
-			UnregisterTempFile(sf.tmp)
 			writtenFiles = append(writtenFiles, sf.dst)
 		}
 		for d := range syncDirs {

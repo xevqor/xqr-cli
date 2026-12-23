@@ -167,3 +167,47 @@ func TestV213CliHardening(t *testing.T) {
 		t.Fatalf("hybrid cmdInfo -i without -u should print locked header: %v", err)
 	}
 }
+
+func TestV2131CliHardening(t *testing.T) {
+	tmp := t.TempDir()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(orig) }()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdKey([]string{"sign", "--o", "out.key"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("out.key"); err != nil {
+		t.Fatalf("out.key: %v", err)
+	}
+	if _, err := os.Lstat("--"); !os.IsNotExist(err) {
+		t.Fatalf("-- created: %v", err)
+	}
+	if err := cmdKey([]string{"--o", "enc.key"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("enc.key"); err != nil {
+		t.Fatalf("enc.key: %v", err)
+	}
+	ck := filepath.Join(tmp, "k,1.key")
+	if err := cmdKey([]string{"-o", ck}); err != nil {
+		t.Fatal(err)
+	}
+	src, vlt, out := filepath.Join(tmp, "s.txt"), filepath.Join(tmp, "c.xqr"), filepath.Join(tmp, "o.txt")
+	if err := os.WriteFile(src, []byte("comma-ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdEnc([]string{src, "-r", ck, "-o", vlt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdDec([]string{vlt, "-i", ck, "-o", out}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(out); err != nil || string(got) != "comma-ok" {
+		t.Fatalf("comma -r: %v %q", err, got)
+	}
+}

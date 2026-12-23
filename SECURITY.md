@@ -7,7 +7,7 @@
 All commits in `xevqor/xqr-cli` are signed with an Ed25519 SSH key (`gpg.format = ssh`) in UTC (`+0000`). Verify release provenance offline:
 
 ```bash
-echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
+echo '273756228+xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
 git -c gpg.ssh.allowedSignersFile=allowed_signers verify-commit HEAD
 ```
 

@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.1.3 (XQR2)"
+const cliVersion = "xqr 2.1.31 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -154,7 +154,7 @@ func cmdEnc(rawArgs []string) error {
 	fs := flag.NewFlagSet("enc", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var outPath, keyfile, signArg, padStr string
-	var recips stringList
+	var recips pathList
 	var hiddenPaths pathList
 	var maxKdf, noEcc, noZip, force, usePass bool
 	fs.StringVar(&outPath, "o", "", "")
@@ -593,7 +593,7 @@ func cmdKey(rawArgs []string) error {
 	fs.StringVar(&outPath, "o", "", "")
 	fs.BoolVar(&force, "f", false, "")
 	fs.BoolVar(&force, "force", false, "")
-	if err := fs.Parse(reorderFlags(rawArgs, map[string]bool{"-o": true})); err != nil {
+	if err := fs.Parse(reorderFlags(rawArgs, buildValueFlags(fs))); err != nil {
 		return err
 	}
 	kind := "enc"
@@ -643,6 +643,7 @@ func cmdKey(rawArgs []string) error {
 		if err := kf.Close(); err != nil {
 			return err
 		}
+		xqr2.SyncParentDir(filepath.Dir(outPath))
 		fmt.Printf("Saved %s key -> %s\nPublic key: %s\n", label, safeTerm(outPath), safeTerm(pub))
 		return nil
 	}

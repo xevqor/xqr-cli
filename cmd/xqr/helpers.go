@@ -19,24 +19,12 @@ import (
 	"math"
 )
 
-type stringList []string
-
 type pathList []string
 
 func (p *pathList) String() string { return strings.Join(*p, ",") }
 func (p *pathList) Set(v string) error {
 	if v != "" {
 		*p = append(*p, v)
-	}
-	return nil
-}
-
-func (s *stringList) String() string { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error {
-	for _, part := range strings.Split(v, ",") {
-		if t := strings.TrimSpace(part); t != "" {
-			*s = append(*s, t)
-		}
 	}
 	return nil
 }

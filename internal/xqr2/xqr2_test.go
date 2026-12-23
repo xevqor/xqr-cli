@@ -686,3 +686,104 @@ func TestV213Hardening(t *testing.T) {
 		t.Fatalf("V-02 hidden: %v", err)
 	}
 }
+
+func TestV2131Hardening(t *testing.T) {
+	tmp := t.TempDir()
+	dst := filepath.Join(tmp, "orig.txt")
+	_ = os.WriteFile(dst, []byte("OLD"), 0600)
+	bf, _ := os.CreateTemp(tmp, ".xqr-bak-*")
+	bp := bf.Name()
+	_ = bf.Close()
+	RegisterTempFile(bp)
+	st := filepath.Join(tmp, "stg.tmp")
+	_ = os.WriteFile(st, []byte("NEW"), 0600)
+	RegisterTempFile(st)
+	if err := stageBackup(dst, bp); err != nil {
+		t.Fatal(err)
+	}
+	CleanupTempFiles()
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "OLD" {
+		t.Fatalf("restore failed: %v %q", err, got)
+	}
+	if _, err := os.Lstat(bp); err == nil {
+		t.Fatal("bak left")
+	}
+	if _, err := os.Lstat(st); err == nil {
+		t.Fatal("stg left")
+	}
+	nf := filepath.Join(tmp, "new.txt")
+	nst := filepath.Join(tmp, "nst.tmp")
+	_ = os.WriteFile(nst, []byte("X"), 0600)
+	RegisterTempFile(nst)
+	if err := commitStagedFile(nst, nf, false); err != nil {
+		t.Fatal(err)
+	}
+	CleanupTempFiles()
+	if _, err := os.Lstat(nf); err == nil {
+		t.Fatal("new not cleaned")
+	}
+	pre := filepath.Join(tmp, "pre")
+	_ = os.Mkdir(pre, 0700)
+	var cr []string
+	if err := ensureDirTracked(filepath.Join(pre, "a/b"), &cr); err != nil {
+		t.Fatal(err)
+	}
+	if len(cr) != 2 {
+		t.Fatalf("want 2 created, got %v", cr)
+	}
+	CleanupTempFiles()
+	if _, err := os.Lstat(pre); err != nil {
+		t.Fatal("pre removed")
+	}
+}
+
+func TestV2131HardeningMore(t *testing.T) {
+	tmp := t.TempDir()
+	dst := filepath.Join(tmp, "ok.txt")
+	_ = os.WriteFile(dst, []byte("OLD"), 0600)
+	bf, _ := os.CreateTemp(tmp, ".xqr-bak-*")
+	bp := bf.Name()
+	_ = bf.Close()
+	RegisterTempFile(bp)
+	st := filepath.Join(tmp, "s2.tmp")
+	_ = os.WriteFile(st, []byte("NEW"), 0600)
+	RegisterTempFile(st)
+	if err := stageBackup(dst, bp); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitStagedFile(st, dst, true); err != nil {
+		t.Fatal(err)
+	}
+	if !claimBackup(bp) {
+		t.Fatal("claimBackup false")
+	}
+	_ = os.Remove(bp)
+	CleanupTempFiles()
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "NEW" {
+		t.Fatalf("committed lost: %v %q", err, got)
+	}
+	nf := filepath.Join(tmp, "n2.txt")
+	ns := filepath.Join(tmp, "n2.tmp")
+	_ = os.WriteFile(ns, []byte("Z"), 0600)
+	RegisterTempFile(ns)
+	if err := commitStagedFile(ns, nf, false); err != nil {
+		t.Fatal(err)
+	}
+	if !claimBundleNew(nf) {
+		t.Fatal("claimBundleNew false")
+	}
+	CleanupTempFiles()
+	if _, err := os.Lstat(nf); err != nil {
+		t.Fatal("n2 removed")
+	}
+	nonDir := filepath.Join(tmp, "f")
+	_ = os.WriteFile(nonDir, []byte("x"), 0600)
+	var cr []string
+	if err := ensureDirTracked(filepath.Join(nonDir, "sub"), &cr); err == nil {
+		t.Fatal("expected error for non-dir parent")
+	}
+	CleanupTempFiles()
+	if _, err := os.Lstat(nonDir); err != nil {
+		t.Fatal("nonDir removed")
+	}
+}
