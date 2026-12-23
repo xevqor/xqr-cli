@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,5 +117,53 @@ func TestV212CliGuards(t *testing.T) {
 		if string(got) != "keep" {
 			t.Fatal("V-14: cmdKey -f overwrote symlink target")
 		}
+	}
+}
+
+func TestV213CliHardening(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	var out, hid string
+	fs.StringVar(&out, "o", "", "")
+	fs.StringVar(&hid, "hidden", "", "")
+	vf := buildValueFlags(fs)
+	got := reorderFlags([]string{"a.txt", "--o", "out.xqr", "-hidden", "sec"}, vf)
+	if want := "--o out.xqr -hidden sec -- a.txt"; strings.Join(got, " ") != want {
+		t.Fatalf("reorderFlags = %q, want %q", strings.Join(got, " "), want)
+	}
+	got2 := reorderFlags([]string{"--o", "out.xqr", "--", "-weird.txt"}, vf)
+	if want := "--o out.xqr -- -weird.txt"; strings.Join(got2, " ") != want {
+		t.Fatalf("reorderFlags -- = %q, want %q", strings.Join(got2, " "), want)
+	}
+	var pl pathList
+	if err := pl.Set("a,b.txt"); err != nil || len(pl) != 1 || pl[0] != "a,b.txt" {
+		t.Fatalf("pathList split comma: %v", pl)
+	}
+	tmp := t.TempDir()
+	d := filepath.Join(tmp, "dir")
+	_ = os.MkdirAll(d, 0700)
+	real := filepath.Join(d, "ok.txt")
+	_ = os.WriteFile(real, []byte("ok"), 0600)
+	sym := filepath.Join(d, "sym.txt")
+	if os.Symlink(real, sym) == nil {
+		if _, err := collectInputFiles([]string{sym}); err == nil {
+			t.Fatal("expected explicit symlink reject")
+		}
+		fs2, err := collectInputFiles([]string{d})
+		if err != nil || len(fs2) != 1 {
+			t.Fatalf("expected symlink skipped, got %v %d", err, len(fs2))
+		}
+	}
+	kf := filepath.Join(tmp, "id.key")
+	if err := cmdKey([]string{"-o", kf}); err != nil {
+		t.Fatal(err)
+	}
+	hv := filepath.Join(tmp, "h.xqr")
+	t.Setenv("XQR_PASS", "hybrid-pw")
+	if err := cmdEnc([]string{real, "-r", kf, "-p", "--no-ecc", "-o", hv}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XQR_PASS", "")
+	if err := cmdInfo([]string{hv, "-i", kf}); err != nil {
+		t.Fatalf("hybrid cmdInfo -i without -u should print locked header: %v", err)
 	}
 }

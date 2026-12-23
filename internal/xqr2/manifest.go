@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"strings"
 )
 
@@ -245,9 +246,29 @@ func validateManifest(m *Manifest) error {
 	if m.Sha256 != "" && !isValidHex64(m.Sha256) {
 		return errors.New("invalid manifest sha256")
 	}
-	for _, e := range m.Index {
-		if e.Offset < 0 || e.Size < 0 || (e.Sha256 != "" && !isValidHex64(e.Sha256)) {
+	if m.Mode == "single" && !m.Compressed && m.Size != nil && m.OrigSize != nil && *m.Size != *m.OrigSize {
+		return errors.New("uncompressed single size mismatch")
+	}
+	if m.Mode == "bundle" && !m.Compressed && m.TotalSize != nil && m.OrigTotalSize != nil && *m.TotalSize != *m.OrigTotalSize {
+		return errors.New("uncompressed bundle size mismatch")
+	}
+	if m.Mode == "bundle" && len(m.Index) > 0 && m.Count != nil && len(m.Index) != *m.Count {
+		return errors.New("manifest index count mismatch")
+	}
+	var prevEnd int64
+	for _, x := range m.Index {
+		if x.Offset < 0 || x.Size < 0 || (x.Sha256 != "" && !isValidHex64(x.Sha256)) {
 			return errors.New("invalid manifest index entry")
+		}
+		if m.Mode == "bundle" {
+			if x.Offset < prevEnd || x.Offset > math.MaxInt64-x.Size {
+				return errors.New("invalid manifest index range")
+			}
+			end := x.Offset + x.Size
+			if m.OrigTotalSize != nil && end > *m.OrigTotalSize {
+				return errors.New("manifest index exceeds bundle size")
+			}
+			prevEnd = end
 		}
 	}
 	return nil

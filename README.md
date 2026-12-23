@@ -19,38 +19,38 @@
 
 ---
 
-## Installation & Verification (`v2.1.2`)
+## Installation & Verification (`v2.1.3`)
 
-Download the static binary for your platform from [GitHub Releases (`v2.1.2`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.1.2) and verify its digest against `SHA256SUMS.txt`:
+Download the static binary for your platform from [GitHub Releases (`v2.1.3`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.1.3) and verify its digest against `SHA256SUMS.txt`:
 
-| Platform | Binary Asset | SHA-256 Checksum (`v2.1.2`) |
+| Platform | Binary Asset | SHA-256 Checksum (`v2.1.3`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `21702c429a81766420bb55b52a53981a2bc41762a5a32b8c2578215f1e0e0553` |
-| **Linux (x86_64)** | `xqr-linux-amd64` | `903099b5affd8da02626106479834fed2219e9a79590953611ed191ce4788da1` |
-| **Linux (ARM64)** | `xqr-linux-arm64` | `749faa3a9b42572614395e000259946382c50a90e225e6103ae8205e26da7c9e` |
-| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `530d8b9ef5c8577e981438f3735ef896c546a066776f6d694cb399517bdcc6fe` |
-| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `6d5ba901b6af176e392f9f571b7dfc90d979218bf5aa8787bb9b5899349b69f9` |
-| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `cc1bd50435d89ab76d6cbf62c66dbb9df745a82a9f5861ee772b23f95a0436b4` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `6ae83be9626fbbd542b8a19f95db3570ad84e8424e890a5d3d3832864eacce47` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `d9d75f903d6a42b313b7eed5400def2178c6759ff49b18dafed3e7a30e674270` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `35e03cf7377b677e0c52f2469fd0591ba7c49e9e765056a1eb33827e88034099` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `37412b0ea8cc7cefad9ddacb1495582fc9cab2deadb025225c64b272d17e5724` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `12c37b195f772daf1e5cd79b71ffc8549e62292ef864754d2d82cbb01b62872d` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `b58f121fa8e5c0b1814ae100157b9003686b82144a0c3d082ceca4857106cb8b` |
 
 ### Quick Install & Provenance Verification
 
 ```bash
 # Android (Termux)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.2/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.3/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.2/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.3/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.2/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.3/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.1.2/xqr-windows-amd64.exe -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.1.3/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
 echo 'xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
-git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.1.2
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.1.3
 ```
 
 ---
@@ -79,9 +79,9 @@ git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.1.2
 | `-k <file>` | Optional binary keyfile mixed into key derivation via `HMAC-SHA512`. |
 | `-s <priv/file>` | Sign encrypted manifest with an `Ed25519` private key (`xqrsigsk1_*` or key file path). |
 | `-t <pub/file>` | Verify trusted `Ed25519` sender public key (`xqrsigpk1_*` or key file path; fail-closed). |
-| `--hidden <path>` | Embed an independent hidden volume during `enc`, or unlock it during `dec` / `info`. |
+| `--hidden <path>` | Embed an independent hidden volume during `enc` (requires `--no-ecc`), or unlock it during `dec` / `info`. |
 | `--pad <size>` | Pad output vault size to a uniform bucket (defaults to auto `64 KB` when compressed, `1 MB` for `--hidden` decoy vaults). |
-| `--max` / `--max-size <n>` | Paranoid `3,000,000` KDF rounds (`--max`); abort decryption above uncompressed limit (`--max-size`). |
+| `--max` / `--max-size <n>` | Paranoid `3,000,000` KDF rounds (`--max`); cap extraction size (default `4G` for compressed vaults; `0` = unlimited). |
 | `-u` | Prompt for passphrase to unlock and inspect encrypted manifest metadata during `xqr info`. |
 | `--no-ecc` / `--no-zip` | Disable default `RS(255,48)`+`RS(255,223)` ECC or internal `DEFLATE-RAW` stream compression (not `.zip` bundling). |
 | `XQR_PASS`, `XQR_HIDDEN_PASS`, `XQR_SK` | Non-interactive environment credentials (prefer `-i my.key` over raw secret tokens in CLI flags). |
@@ -100,14 +100,14 @@ xqr key -o my.key
 xqr key sign -o sig.key
 
 # 3. Hybrid X25519 + Passphrase + Ed25519 signature + Hidden Volume + 10 MB bucket padding
-xqr enc decoy/ -r my.key -p -s sig.key --hidden secret/ --pad 10M -o vault.xqr
+xqr enc decoy/ -r my.key -p -s sig.key --hidden secret/ --no-ecc --pad 10M -o vault.xqr
 
 # 4. Unlock hidden volume with fail-closed trusted sender verification
 xqr dec vault.xqr -i my.key -t sig.key --hidden -o ./recovered
 
-# 5. Inspect archive header without keys, or unlock full manifest metadata
+# 5. Inspect archive header without keys, or unlock hybrid manifest metadata (-u + -i)
 xqr info vault.xqr
-xqr info vault.xqr -i my.key -t sig.key
+xqr info vault.xqr -u -i my.key -t sig.key
 ```
 
 ---
@@ -126,6 +126,8 @@ xqr info vault.xqr -i my.key -t sig.key
 
 ## Security Hardening & Build from Source
 
+* **Non-Wire Security Hardening (`v2.1.3`):** Rejects duplicate case-folded/sanitized bundle paths and paths outside `1..4096 B`, rejects explicit symlinks/FIFOs (skips non-regular entries during folder walk with warning) and `0`-byte keyfiles, adds TOCTOU `(size, modTime)` + streaming SHA-256 checks during encryption, enforces a default `4 GiB` cap for compressed vaults (`--max-size 0` disables; uncompressed vaults check `expected <= fileSize` post-AEAD), isolates `probeHidden` from outer unlocks, backs up targets for atomic rollback on `Overwrite=true` bundle failures, tracks created dirs for signal cleanup, adds parent-dir `fsync`, hardens `reorderFlags` (`--`), `pathList` (`--hidden` commas), `cmdInfo` (`-u` gating), fail-closed echo errors, and manifest invariants while preserving `.XQR` v2 wire parity.
+* **Threat Model Notes (`XQR2`):** Public header ECC flag and `1 MB` decoy alignment remain observable (`--hidden` requires `--no-ecc`); header bytes `5..7` are outside AAD/transcript for web re-key compatibility; Go `Zeroize` is best-effort under GC; Ed25519 V2 signatures bind canonical JSON manifest transcripts.
 * **Non-Wire Security Hardening (`v2.1.2`):** Rejects `--hidden` + RS-ECC and mode 2 hidden passwords, aligns `hdr.Compressed` with the outer volume, joins enc/dec pipe goroutines with `Sync()`/close checks and bundle duplicate/overflow guards, enforces strict Base64URL keys (`1 MiB` cap), strict JSON manifests, canonical `SignerPub`, `safeTerm` ANSI/bidi escaping, bounds-checked `parseByteSize`, and symlink-safe `cmdKey -f` overwrites while preserving `.XQR` v2 wire parity.
 * **Bounded Sender Transcript Allocation (`v2.0.12`):** Enforces an explicit `1 MiB` upper bound on canonical JSON manifest transcripts in `BuildSenderTranscriptV2` prior to slice allocation, eliminating integer overflow risk without altering `.XQR` wire parity.
 * **Sealed Sender V2 Canonical Signing (`v2.0.11`):** Aligns Ed25519 sender signatures with `XEVQOR-ED25519-SEALED-SENDER-V2` canonical JSON manifest transcripts for full Web/CLI interoperability while preserving V1 verification fallback.

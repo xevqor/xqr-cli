@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/sha512"
+	"errors"
 	"io"
 )
 
@@ -66,8 +67,7 @@ func DeriveKeyfileDigest512(r io.Reader) ([]byte, error) {
 		}
 	}
 	if len(digests) == 0 {
-		sum := sha512.Sum512(nil)
-		return sum[:], nil
+		return nil, errors.New("keyfile is empty (0 bytes)")
 	}
 	if len(digests) == 1 {
 		return digests[0], nil

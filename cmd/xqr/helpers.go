@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -19,6 +20,16 @@ import (
 )
 
 type stringList []string
+
+type pathList []string
+
+func (p *pathList) String() string { return strings.Join(*p, ",") }
+func (p *pathList) Set(v string) error {
+	if v != "" {
+		*p = append(*p, v)
+	}
+	return nil
+}
 
 func (s *stringList) String() string { return strings.Join(*s, ",") }
 func (s *stringList) Set(v string) error {
@@ -139,7 +150,7 @@ func readSecretPrompt(label string, confirm bool) (string, error) {
 	readHidden := func(prompt string) (string, error) {
 		restoreTerm, ok := setTerminalEcho(os.Stdin, false)
 		if !ok {
-			fmt.Fprintln(os.Stderr, "Warning: terminal echo could not be disabled")
+			return "", errors.New("terminal echo could not be disabled; aborting prompt")
 		}
 		fmt.Fprint(os.Stderr, prompt)
 		var once sync.Once
@@ -228,11 +239,14 @@ func collectInputFiles(paths []string) ([]xqr2.InputFile, error) {
 	var out []xqr2.InputFile
 	for _, p := range paths {
 		clean := filepath.Clean(p)
-		st, err := os.Stat(clean)
+		st, err := os.Lstat(clean)
 		if err != nil {
 			return nil, err
 		}
 		if !st.IsDir() {
+			if !st.Mode().IsRegular() {
+				return nil, fmt.Errorf("non-regular input rejected: %s", clean)
+			}
 			out = append(out, xqr2.InputFile{DiskPath: clean, RelPath: filepath.Base(clean), Size: st.Size()})
 			continue
 		}
@@ -244,6 +258,10 @@ func collectInputFiles(paths []string) ([]xqr2.InputFile, error) {
 			info, iErr := d.Info()
 			if iErr != nil {
 				return iErr
+			}
+			if !info.Mode().IsRegular() {
+				fmt.Fprintf(os.Stderr, "Warning: skipping non-regular entry %s\n", wp)
+				return nil
 			}
 			rel, rErr := filepath.Rel(clean, wp)
 			if rErr != nil {
@@ -280,7 +298,10 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 			pos = append(pos, a)
 		}
 	}
-	return append(flags, pos...)
+	if len(pos) > 0 {
+		return append(append(flags, "--"), pos...)
+	}
+	return flags
 }
 
 func validateKeyfilePath(path string) error {
@@ -323,4 +344,18 @@ func safeTerm(s string) string {
 		}
 	}
 	return b.String()
+}
+
+type boolFlagger interface{ IsBoolFlag() bool }
+
+func buildValueFlags(fs *flag.FlagSet) map[string]bool {
+	m := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlagger); ok && bf.IsBoolFlag() {
+			return
+		}
+		m["-"+f.Name] = true
+		m["--"+f.Name] = true
+	})
+	return m
 }

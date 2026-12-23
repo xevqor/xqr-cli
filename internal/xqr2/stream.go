@@ -14,13 +14,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
 	activeTempMu    sync.Mutex
 	activeTempFiles = make(map[string]struct{})
+	activeTempDirs  []string
 )
 
 func RegisterTempFile(path string) {
@@ -39,6 +42,35 @@ func UnregisterTempFile(path string) {
 	}
 }
 
+func RegisterTempDir(d string) {
+	if d != "" {
+		activeTempMu.Lock()
+		activeTempDirs = append(activeTempDirs, d)
+		activeTempMu.Unlock()
+	}
+}
+
+func UnregisterTempDir(d string) {
+	activeTempMu.Lock()
+	for i := len(activeTempDirs) - 1; i >= 0; i-- {
+		if activeTempDirs[i] == d {
+			activeTempDirs = append(activeTempDirs[:i], activeTempDirs[i+1:]...)
+			break
+		}
+	}
+	activeTempMu.Unlock()
+}
+
+func syncParentDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if df, err := os.Open(dir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+}
+
 func CleanupTempFiles() {
 	activeTempMu.Lock()
 	var ps []string
@@ -46,9 +78,14 @@ func CleanupTempFiles() {
 		ps = append(ps, k)
 	}
 	activeTempFiles = make(map[string]struct{})
+	ds := append([]string(nil), activeTempDirs...)
+	activeTempDirs = nil
 	activeTempMu.Unlock()
 	for _, k := range ps {
 		_ = os.Remove(k)
+	}
+	for i := len(ds) - 1; i >= 0; i-- {
+		_ = os.Remove(ds[i])
 	}
 }
 
@@ -88,6 +125,7 @@ type EncryptResult struct {
 	RepairedNotice  string
 	EffectiveBucket int64
 	AutoPadReason   string
+	IndexNotice     string
 }
 
 type DecryptOptions struct {
@@ -95,6 +133,7 @@ type DecryptOptions struct {
 	OutputPath          string
 	Overwrite           bool
 	MaxUncompressedSize int64
+	MaxCompressedSize   int64
 	Password            string
 	KeyfilePath         string
 	PrivKeyStr          string
@@ -183,6 +222,7 @@ type preparedEntry struct {
 	pathBytes []byte
 	size      int64
 	preSha256 string
+	modTime   time.Time
 }
 
 type volumeSource struct {
@@ -192,6 +232,7 @@ type volumeSource struct {
 	compAutoSkipped bool
 	totalPlainBytes int64
 	compMemBuf      []byte
+	indexNotice     string
 }
 
 func (vs *volumeSource) cleanup() {
@@ -204,54 +245,27 @@ func (vs *volumeSource) cleanup() {
 func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 	buf := make([]byte, ChunkSize)
 	defer Zeroize(buf)
-
-	if len(entries) == 1 {
-		f, err := os.Open(entries[0].diskPath)
+	copyOne := func(x preparedEntry) error {
+		f, err := os.Open(x.diskPath)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		var readBytes int64
-		for {
-			n, rErr := io.ReadFull(f, buf)
-			if n > 0 {
-				readBytes += int64(n)
-				if _, wErr := w.Write(buf[:n]); wErr != nil {
-					return wErr
-				}
-			}
-			if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
-				break
-			}
-			if rErr != nil {
-				return rErr
-			}
-		}
-		if readBytes != entries[0].size {
-			return fmt.Errorf("input file %q changed size during encryption (expected %d, got %d)", entries[0].relPath, entries[0].size, readBytes)
-		}
-		return nil
-	}
-
-	for _, e := range entries {
-		hdr := make([]byte, 4+len(e.pathBytes)+8)
-		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(e.pathBytes)))
-		copy(hdr[4:4+len(e.pathBytes)], e.pathBytes)
-		binary.LittleEndian.PutUint64(hdr[4+len(e.pathBytes):], uint64(e.size))
-		if _, err := w.Write(hdr); err != nil {
-			return err
-		}
-		f, err := os.Open(e.diskPath)
+		st, err := f.Stat()
 		if err != nil {
 			return err
 		}
-		var readBytes int64
+		if !st.Mode().IsRegular() || st.Size() != x.size || !st.ModTime().Equal(x.modTime) {
+			return fmt.Errorf("input file %q changed before encryption", x.relPath)
+		}
+		fh := sha256.New()
+		var rb int64
 		for {
 			n, rErr := io.ReadFull(f, buf)
 			if n > 0 {
-				readBytes += int64(n)
+				rb += int64(n)
+				fh.Write(buf[:n])
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
-					f.Close()
 					return wErr
 				}
 			}
@@ -259,13 +273,27 @@ func streamRawEntries(entries []preparedEntry, w io.Writer) error {
 				break
 			}
 			if rErr != nil {
-				f.Close()
 				return rErr
 			}
 		}
-		f.Close()
-		if readBytes != e.size {
-			return fmt.Errorf("input file %q changed size during encryption (expected %d, got %d)", e.relPath, e.size, readBytes)
+		if rb != x.size || hex.EncodeToString(fh.Sum(nil)) != x.preSha256 {
+			return fmt.Errorf("input file %q modified during encryption", x.relPath)
+		}
+		return nil
+	}
+	if len(entries) == 1 {
+		return copyOne(entries[0])
+	}
+	for _, x := range entries {
+		hdr := make([]byte, 4+len(x.pathBytes)+8)
+		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(x.pathBytes)))
+		copy(hdr[4:4+len(x.pathBytes)], x.pathBytes)
+		binary.LittleEndian.PutUint64(hdr[4+len(x.pathBytes):], uint64(x.size))
+		if _, err := w.Write(hdr); err != nil {
+			return err
+		}
+		if err := copyOne(x); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -278,6 +306,7 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 	var entries []preparedEntry
 	isBundle := len(files) > 1
 	bundleHasher := sha256.New()
+	seenRel := make(map[string]bool)
 	buf := make([]byte, ChunkSize)
 	defer Zeroize(buf)
 
@@ -286,12 +315,25 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 		if rel == "file.bin" && in.RelPath == "" {
 			rel = SanitizeRelPath(filepath.Base(in.DiskPath))
 		}
-		st, err := os.Stat(in.DiskPath)
+		st, err := os.Lstat(in.DiskPath)
 		if err != nil {
 			return nil, err
 		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("non-regular input rejected: %s", in.DiskPath)
+		}
 		sz := st.Size()
 		pb := []byte(rel)
+		if len(pb) == 0 || len(pb) > 4096 {
+			return nil, fmt.Errorf("bundle path length out of range (1..4096): %q", rel)
+		}
+		if isBundle {
+			kl := strings.ToLower(rel)
+			if seenRel[kl] {
+				return nil, fmt.Errorf("duplicate bundle entry %q", rel)
+			}
+			seenRel[kl] = true
+		}
 		if isBundle {
 			hdr := make([]byte, 4+len(pb)+8)
 			binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(pb)))
@@ -327,6 +369,7 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 			pathBytes: pb,
 			size:      sz,
 			preSha256: hex.EncodeToString(fh.Sum(nil)),
+			modTime:   st.ModTime(),
 		})
 	}
 
@@ -452,6 +495,7 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 		idx := seekIndex
 		if effectiveComp {
 			idx = []ManifestEntry{}
+			vs.indexNotice = "bundle seek index omitted (compression enabled)"
 		}
 		vs.meta = &Manifest{
 			Fmt:           "XQR2",
@@ -466,6 +510,7 @@ func prepareVolumeSource(files []InputFile, useComp bool) (*volumeSource, error)
 		if !effectiveComp && len(vs.meta.Index) > 0 {
 			if packed, err := PackFixedMetadata(vs.meta); err != nil {
 				vs.meta.Index = []ManifestEntry{}
+				vs.indexNotice = "bundle seek index omitted (metadata exceeds 16 KB limit)"
 			} else {
 				Zeroize(packed)
 			}
@@ -848,8 +893,16 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
 		return nil, err
 	}
+	syncParentDir(filepath.Dir(opts.OutputPath))
 	committed = true
 
+	idxNotice := outerSource.indexNotice
+	if hiddenSource != nil && hiddenSource.indexNotice != "" {
+		if idxNotice != "" {
+			idxNotice += "; "
+		}
+		idxNotice += "hidden: " + hiddenSource.indexNotice
+	}
 	res := &EncryptResult{
 		OutputPath:      opts.OutputPath,
 		VaultSize:       totalWritten,
@@ -858,6 +911,7 @@ func EncryptArchive(opts EncryptOptions) (*EncryptResult, error) {
 		CompAutoSkipped: outerSource.compAutoSkipped,
 		EffectiveBucket: effBucket,
 		AutoPadReason:   autoPadReason,
+		IndexNotice:     idxNotice,
 	}
 	if decoy {
 		res.HiddenMeta = hiddenSource.meta
@@ -945,7 +999,7 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 	if outerErr == nil {
 		repaired += repKr
 	}
-	if outerErr == nil {
+	if !probeHidden && outerErr == nil {
 		if fek, err := UnwrapKeyring(outerKr, hdr.ModeCode, hdr.OuterSalt[:], hdr.Iterations, password, kfDigest, privKeyStr, "OUT", hdr.Raw48); err == nil {
 			defer Zeroize(fek)
 			metaKey, dataKey, err := ExpandFekKeys(fek, hdr.OuterSalt[:])
@@ -1090,7 +1144,7 @@ func unlockVolume(f *os.File, fileSize int64, password string, kfDigest []byte, 
 				signed:        signed,
 				signerPub:     sigPub,
 				trustedMatch:  trustedMatch,
-				repairedBytes: hRepKr + hRepMeta,
+				repairedBytes: hdr.RepairedHdr + hRepKr + hRepMeta,
 			}, nil
 		}
 	}
@@ -1222,8 +1276,18 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		return nil, fmt.Errorf("unsupported volume mode: %s", uv.meta.Mode)
 	}
 
-	if opts.MaxUncompressedSize > 0 && expectedUncomp > opts.MaxUncompressedSize {
-		return nil, fmt.Errorf("uncompressed size (%d bytes) exceeds --max-size (%d bytes)", expectedUncomp, opts.MaxUncompressedSize)
+	effectiveMax := opts.MaxUncompressedSize
+	if effectiveMax == 0 && uv.compressed && opts.MaxCompressedSize > 0 {
+		effectiveMax = opts.MaxCompressedSize
+	}
+	if !uv.compressed && expectedUncomp > st.Size() {
+		return nil, fmt.Errorf("uncompressed manifest size (%d bytes) exceeds archive file size (%d bytes)", expectedUncomp, st.Size())
+	}
+	if effectiveMax > 0 && expectedUncomp > effectiveMax {
+		if opts.MaxUncompressedSize == 0 && uv.compressed {
+			return nil, fmt.Errorf("compressed volume uncompressed size (%d bytes) exceeds safety cap (%d bytes); re-run with --max-size <size> or --max-size 0", expectedUncomp, effectiveMax)
+		}
+		return nil, fmt.Errorf("uncompressed size (%d bytes) exceeds --max-size (%d bytes)", expectedUncomp, effectiveMax)
 	}
 	expectedCipherPlain := uv.meta.StreamBytes()
 	if expectedCipherPlain < 0 {
@@ -1346,7 +1410,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		tmpOutPath := tmpOut.Name()
 		RegisterTempFile(tmpOutPath)
 		copyBuf := make([]byte, ChunkSize)
-		lw := &limitedWriter{w: tmpOut, max: opts.MaxUncompressedSize}
+		lw := &limitedWriter{w: tmpOut, max: effectiveMax}
 		_, copyErr := io.CopyBuffer(lw, teeStream, copyBuf)
 		Zeroize(copyBuf)
 		syncErr := tmpOut.Sync()
@@ -1380,6 +1444,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			UnregisterTempFile(tmpOutPath)
 			return nil, err
 		}
+		syncParentDir(filepath.Dir(targetPath))
 		UnregisterTempFile(tmpOutPath)
 		writtenFiles = append(writtenFiles, targetPath)
 	} else {
@@ -1392,7 +1457,9 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		}
 		bundleOK := false
 		type stagedBundleFile struct{ tmp, dst string }
+		type backupFile struct{ bak, dst string }
 		var staged []stagedBundleFile
+		var backups []backupFile
 		var createdDirs []string
 		defer func() {
 			for _, sf := range staged {
@@ -1402,12 +1469,23 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				}
 			}
 			if !bundleOK {
-				if !opts.Overwrite {
-					for _, wf := range writtenFiles {
-						_ = os.Remove(wf)
-					}
+				for _, wf := range writtenFiles {
+					_ = os.Remove(wf)
 				}
-				for j := len(createdDirs) - 1; j >= 0; j-- {
+				for j := len(backups) - 1; j >= 0; j-- {
+					if runtime.GOOS == "windows" {
+						_ = os.Remove(backups[j].dst)
+					}
+					_ = os.Rename(backups[j].bak, backups[j].dst)
+				}
+			} else {
+				for _, b := range backups {
+					_ = os.Remove(b.bak)
+				}
+			}
+			for j := len(createdDirs) - 1; j >= 0; j-- {
+				UnregisterTempDir(createdDirs[j])
+				if !bundleOK {
 					_ = os.Remove(createdDirs[j])
 				}
 			}
@@ -1427,6 +1505,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 				if err := os.Mkdir(missing[j], 0700); err != nil && !errors.Is(err, os.ErrExist) {
 					return err
 				}
+				RegisterTempDir(missing[j])
 				createdDirs = append(createdDirs, missing[j])
 			}
 			return nil
@@ -1506,7 +1585,7 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 			}
 			tmpPath := tmpF.Name()
 			RegisterTempFile(tmpPath)
-			lw := &limitedWriter{w: tmpF, written: totalBundleWritten, max: opts.MaxUncompressedSize}
+			lw := &limitedWriter{w: tmpF, written: totalBundleWritten, max: effectiveMax}
 			nCopied, copyErr := io.CopyBuffer(lw, io.LimitReader(teeStream, int64(fSize)), copyBuf)
 			syncErr := tmpF.Sync()
 			closeErr := tmpF.Close()
@@ -1548,12 +1627,38 @@ func DecryptArchive(opts DecryptOptions) (*DecryptResult, error) {
 		if uv.meta.Sha256 != "" && verifiedHex != uv.meta.Sha256 {
 			return nil, errors.New("internal bundle sha-256 parity mismatch")
 		}
+		syncDirs := make(map[string]bool)
 		for _, sf := range staged {
+			if opts.Overwrite {
+				if ds, lErr := os.Lstat(sf.dst); lErr == nil {
+					if ds.IsDir() {
+						return nil, fmt.Errorf("cannot overwrite directory %q", sf.dst)
+					}
+					bf, bErr := os.CreateTemp(filepath.Dir(sf.dst), ".xqr-bak-*")
+					if bErr != nil {
+						return nil, bErr
+					}
+					bp := bf.Name()
+					_ = bf.Close()
+					if runtime.GOOS == "windows" {
+						_ = os.Remove(bp)
+					}
+					if rErr := os.Rename(sf.dst, bp); rErr != nil {
+						_ = os.Remove(bp)
+						return nil, rErr
+					}
+					backups = append(backups, backupFile{bak: bp, dst: sf.dst})
+				}
+			}
 			if err := os.Rename(sf.tmp, sf.dst); err != nil {
 				return nil, err
 			}
+			syncDirs[filepath.Dir(sf.dst)] = true
 			UnregisterTempFile(sf.tmp)
 			writtenFiles = append(writtenFiles, sf.dst)
+		}
+		for d := range syncDirs {
+			syncParentDir(d)
 		}
 		bundleOK = true
 	}

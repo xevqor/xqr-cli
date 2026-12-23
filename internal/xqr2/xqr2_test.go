@@ -550,3 +550,139 @@ func TestManifestStrictAndLineSeps(t *testing.T) {
 		}
 	}
 }
+
+func TestV213Hardening(t *testing.T) {
+	tmp := t.TempDir()
+	a := filepath.Join(tmp, "a.txt")
+	b := filepath.Join(tmp, "b.txt")
+	_ = os.WriteFile(a, bytes.Repeat([]byte("A"), 65536), 0600)
+	_ = os.WriteFile(b, []byte("BB"), 0600)
+	v := filepath.Join(tmp, "v.xqr")
+	for _, pair := range [][2]string{{"a:b.txt", "a_b.txt"}, {".hid", "hid"}} {
+		if _, err := EncryptArchive(EncryptOptions{
+			OuterFiles: []InputFile{{DiskPath: a, RelPath: pair[0]}, {DiskPath: b, RelPath: pair[1]}},
+			OutputPath: v, EccEnabled: false, OuterPassword: "pw",
+		}); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected dup err for %v, got %v", pair, err)
+		}
+	}
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: a, RelPath: strings.Repeat("p", 4097)}},
+		OutputPath: v, EccEnabled: false, OuterPassword: "pw",
+	}); err == nil || !strings.Contains(err.Error(), "4096") {
+		t.Fatalf("expected 4096 err, got %v", err)
+	}
+	if _, err := DeriveKeyfileDigest512(bytes.NewReader(nil)); err == nil {
+		t.Fatal("expected empty keyfile error")
+	}
+	ln := filepath.Join(tmp, "sym.txt")
+	if os.Symlink(a, ln) == nil {
+		if _, err := EncryptArchive(EncryptOptions{
+			OuterFiles: []InputFile{{DiskPath: ln, RelPath: "sym.txt"}},
+			OutputPath: v, EccEnabled: false, OuterPassword: "pw",
+		}); err == nil {
+			t.Fatal("expected symlink rejection")
+		}
+	}
+	cv := filepath.Join(tmp, "c.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: a, RelPath: "a.txt"}},
+		OutputPath: cv, Compress: true, EccEnabled: false, OuterPassword: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: cv, OutputPath: filepath.Join(tmp, "bad"), Password: "pw", MaxCompressedSize: 1024,
+	}); err == nil || !strings.Contains(err.Error(), "safety cap") {
+		t.Fatalf("expected cap err, got %v", err)
+	}
+	rb := make([]byte, 4096)
+	_, _ = rand.Read(rb)
+	rf := filepath.Join(tmp, "r.bin")
+	_ = os.WriteFile(rf, rb, 0600)
+	uv := filepath.Join(tmp, "u.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: rf, RelPath: "r.bin"}},
+		OutputPath: uv, Compress: false, EccEnabled: false, OuterPassword: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: uv, OutputPath: filepath.Join(tmp, "u.out"), Password: "pw", MaxCompressedSize: 1024,
+	}); err != nil {
+		t.Fatalf("uncompressed ignored MaxCompressedSize: %v", err)
+	}
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: uv, OutputPath: filepath.Join(tmp, "p.out"), Password: "pw", ProbeHidden: true,
+	}); err == nil {
+		t.Fatal("probeHidden must not return OUTER")
+	}
+	zeroF := filepath.Join(tmp, "z.bin")
+	_ = os.WriteFile(zeroF, nil, 0600)
+	zv := filepath.Join(tmp, "z.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: zeroF, RelPath: "z.bin"}},
+		OutputPath: zv, Compress: true, EccEnabled: false, OuterPassword: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: zv, OutputPath: filepath.Join(tmp, "z.out"), Password: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bv := filepath.Join(tmp, "b.xqr")
+	er, err := EncryptArchive(EncryptOptions{
+		OuterFiles: []InputFile{{DiskPath: a, RelPath: "f1.txt"}, {DiskPath: b, RelPath: "f2.txt"}},
+		OutputPath: bv, Compress: true, EccEnabled: false, OuterPassword: "pw",
+	})
+	if err != nil || er.IndexNotice == "" {
+		t.Fatalf("expected IndexNotice, err=%v", err)
+	}
+	bd := filepath.Join(tmp, "bd")
+	_ = os.MkdirAll(filepath.Join(bd, "f2.txt"), 0700)
+	_ = os.WriteFile(filepath.Join(bd, "f1.txt"), []byte("OLD1"), 0600)
+	if _, err := DecryptArchive(DecryptOptions{
+		ArchivePath: bv, OutputPath: bd, Overwrite: true, Password: "pw",
+	}); err == nil {
+		t.Fatal("expected dir overwrite error")
+	}
+	if got, _ := os.ReadFile(filepath.Join(bd, "f1.txt")); string(got) != "OLD1" {
+		t.Fatalf("backup rollback failed: %q", string(got))
+	}
+	s1, s2, cnt := int64(10), int64(20), 2
+	if err := validateManifest(&Manifest{Fmt: "XQR2", Mode: "single", Size: &s1, OrigSize: &s2}); err == nil {
+		t.Fatal("expected single uncompressed mismatch")
+	}
+	if err := validateManifest(&Manifest{Fmt: "XQR2", Mode: "bundle", Count: &cnt, Index: []ManifestEntry{{Path: "a", Offset: 0, Size: 5}}}); err == nil {
+		t.Fatal("expected count/index mismatch")
+	}
+	if err := validateManifest(&Manifest{Fmt: "XQR2", Mode: "bundle", OrigTotalSize: &s1, Index: []ManifestEntry{{Path: "a", Offset: 6, Size: 5}, {Path: "b", Offset: 7, Size: 1}}}); err == nil {
+		t.Fatal("expected index overlap error")
+	}
+	cO := filepath.Join(tmp, "co.txt")
+	cH := filepath.Join(tmp, "ch.txt")
+	_ = os.WriteFile(cO, bytes.Repeat([]byte("O"), 8192), 0600)
+	_ = os.WriteFile(cH, bytes.Repeat([]byte("H"), 8192), 0600)
+	pubX, privX, _ := GenerateX25519Pair()
+	cvh := filepath.Join(tmp, "cvh.xqr")
+	if _, err := EncryptArchive(EncryptOptions{
+		OuterFiles:  []InputFile{{DiskPath: cO, RelPath: "o.txt"}},
+		HiddenFiles: []InputFile{{DiskPath: cH, RelPath: "h.txt"}},
+		OutputPath:  cvh, Compress: true, EccEnabled: false,
+		HiddenModeCode: 3, RecipientPubs: []string{pubX}, HiddenPassword: "hpw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(cvh)
+	var h48 [V2HeaderLen]byte
+	copy(h48[:], raw[:V2HeaderLen])
+	if hh, err := ParseHeader(h48); err != nil || !hh.Compressed {
+		t.Fatalf("V-02 compressible outer: err=%v hdr=%+v", err, hh)
+	}
+	if dec, err := DecryptArchive(DecryptOptions{
+		ArchivePath: cvh, OutputPath: filepath.Join(tmp, "ch.out"), PrivKeyStr: privX, Password: "hpw", ProbeHidden: true,
+	}); err != nil || dec.VolumeKind != "HIDDEN" {
+		t.Fatalf("V-02 hidden: %v", err)
+	}
+}

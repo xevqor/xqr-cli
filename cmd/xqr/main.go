@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.1.2 (XQR2)"
+const cliVersion = "xqr 2.1.3 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -52,7 +52,7 @@ func main() {
 			continue
 		}
 		if strings.Contains(t, "/") {
-			if t == os.Args[0] || (exe != "" && t == exe) || (strings.HasPrefix(t, "/") && filepath.Base(t) == filepath.Base(os.Args[0])) {
+			if t == os.Args[0] || (exe != "" && t == exe) {
 				args = args[1:]
 				continue
 			}
@@ -154,7 +154,8 @@ func cmdEnc(rawArgs []string) error {
 	fs := flag.NewFlagSet("enc", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var outPath, keyfile, signArg, padStr string
-	var recips, hiddenPaths stringList
+	var recips stringList
+	var hiddenPaths pathList
 	var maxKdf, noEcc, noZip, force, usePass bool
 	fs.StringVar(&outPath, "o", "", "")
 	fs.Var(&recips, "r", "")
@@ -170,8 +171,7 @@ func cmdEnc(rawArgs []string) error {
 	fs.BoolVar(&usePass, "p", false, "")
 	fs.BoolVar(&usePass, "pass", false, "")
 
-	valFlags := map[string]bool{"-o": true, "-r": true, "-k": true, "-s": true, "--hidden": true, "--pad": true}
-	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
+	if err := fs.Parse(reorderFlags(rawArgs, buildValueFlags(fs))); err != nil {
 		return err
 	}
 	targets := fs.Args()
@@ -312,6 +312,9 @@ func cmdEnc(rawArgs []string) error {
 	if res.AutoPadReason != "" {
 		fmt.Printf("Padding: %s\n", res.AutoPadReason)
 	}
+	if res.IndexNotice != "" {
+		fmt.Fprintf(os.Stderr, "Note: %s\n", res.IndexNotice)
+	}
 	fmt.Printf("SHA-256: %s\n", res.PostSha256)
 	if res.HiddenMeta != nil {
 		fmt.Println("Dual-Volume: Outer + Hidden embedded")
@@ -333,8 +336,7 @@ func cmdDec(rawArgs []string) error {
 	fs.BoolVar(&force, "f", false, "")
 	fs.BoolVar(&force, "force", false, "")
 
-	valFlags := map[string]bool{"-o": true, "-i": true, "-k": true, "-t": true, "--max-size": true}
-	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
+	if err := fs.Parse(reorderFlags(rawArgs, buildValueFlags(fs))); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -363,9 +365,20 @@ func cmdDec(rawArgs []string) error {
 	if err := validateKeyfilePath(keyfile); err != nil {
 		return err
 	}
-	maxBytes, err := parseByteSize(maxSizeStr)
-	if err != nil {
-		return err
+	maxSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "max-size" {
+			maxSet = true
+		}
+	})
+	var maxBytes, maxCompBytes int64
+	if maxSet && strings.TrimSpace(maxSizeStr) != "" {
+		maxBytes, err = parseByteSize(maxSizeStr)
+		if err != nil {
+			return err
+		}
+	} else {
+		maxCompBytes = 4 << 30
 	}
 
 	f, err := os.Open(archivePath)
@@ -409,6 +422,7 @@ func cmdDec(rawArgs []string) error {
 		OutputPath:          outPath,
 		Overwrite:           force,
 		MaxUncompressedSize: maxBytes,
+		MaxCompressedSize:   maxCompBytes,
 		Password:            pass,
 		KeyfilePath:         keyfile,
 		PrivKeyStr:          privKey,
@@ -429,7 +443,7 @@ func cmdDec(rawArgs []string) error {
 		fmt.Printf("  -> %s\n", safeTerm(wf))
 	}
 	if res.Signed {
-		status := "Signed by " + safeTerm(safeTerm(res.SignerPub))
+		status := "Signed by " + safeTerm(res.SignerPub)
 		if res.TrustedMatch != nil && *res.TrustedMatch {
 			status += " [TRUSTED MATCH]"
 		} else if trustedPub == "" {
@@ -454,8 +468,7 @@ func cmdInfo(rawArgs []string) error {
 	fs.BoolVar(&probeHidden, "hidden", false, "")
 	fs.BoolVar(&unlock, "u", false, "")
 
-	valFlags := map[string]bool{"-i": true, "-k": true, "-t": true}
-	if err := fs.Parse(reorderFlags(rawArgs, valFlags)); err != nil {
+	if err := fs.Parse(reorderFlags(rawArgs, buildValueFlags(fs))); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -497,29 +510,36 @@ func cmdInfo(rawArgs []string) error {
 	if err != nil {
 		return err
 	}
-	pass := os.Getenv("XQR_PASS")
-	if probeHidden {
-		pass = os.Getenv("XQR_HIDDEN_PASS")
-	}
+	pass, usePriv := "", ""
 	if unlock || probeHidden {
-		if !probeHidden && hdr.ModeCode == 2 && privKey == "" {
+		usePriv = privKey
+		pass = os.Getenv("XQR_PASS")
+		if probeHidden {
+			pass = os.Getenv("XQR_HIDDEN_PASS")
+		}
+		if !probeHidden && hdr.ModeCode == 2 && usePriv == "" {
 			return errors.New("this vault requires an X25519 private key (-i <key>)")
 		}
-		if !probeHidden && hdr.ModeCode == 3 && privKey == "" {
+		if !probeHidden && hdr.ModeCode == 3 && usePriv == "" {
 			return errors.New("hybrid vault requires both -i <key> and passphrase")
 		}
 		if pass == "" && (probeHidden || hdr.ModeCode != 2) {
-			label := "Password"
+			lbl := "Password"
 			if probeHidden {
-				label = "Hidden password"
+				lbl = "Hidden password"
 			}
-			pass, err = readSecretPrompt(label, false)
+			pass, err = readSecretPrompt(lbl, false)
 			if err != nil {
 				return err
 			}
 		}
+		if pass == "" && usePriv == "" {
+			return errors.New("unlock requires a passphrase or -i <key>")
+		}
+	} else if privKey != "" && hdr.ModeCode == 2 {
+		usePriv = privKey
 	}
-	res, err := xqr2.InspectArchive(archivePath, pass, keyfile, privKey, trustedPub, probeHidden)
+	res, err := xqr2.InspectArchive(archivePath, pass, keyfile, usePriv, trustedPub, probeHidden)
 	if err != nil {
 		return err
 	}
@@ -530,7 +550,11 @@ func cmdInfo(rawArgs []string) error {
 		fmt.Printf("RS-ECC  : Healed %d corrupted byte(s)\n", res.RepairedBytes)
 	}
 	if !res.Unlocked {
-		fmt.Println("Manifest: Locked (pass -u or -i to inspect contents)")
+		if !unlock && !probeHidden && privKey != "" && res.Header.ModeCode == 3 {
+			fmt.Println("Manifest: Locked (hybrid vault requires -u with -i to unlock)")
+		} else {
+			fmt.Println("Manifest: Locked (pass -u or -i to inspect contents)")
+		}
 		if trustedPub != "" {
 			return errors.New("trusted signer (-t) cannot be verified while manifest is locked (pass -u or -i)")
 		}
