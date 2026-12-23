@@ -211,3 +211,33 @@ func TestV2131CliHardening(t *testing.T) {
 		t.Fatalf("comma -r: %v %q", err, got)
 	}
 }
+
+func TestV2132CliKeyAtomicGuards(t *testing.T) {
+	tmp := t.TempDir()
+	kf := filepath.Join(tmp, "k.key")
+	_ = os.WriteFile(kf, []byte("orig"), 0600)
+	if err := cmdKey([]string{"-o", kf}); err == nil {
+		t.Fatal("cmdKey overwrote existing key without -f")
+	}
+	if b, _ := os.ReadFile(kf); string(b) != "orig" {
+		t.Fatalf("orig key modified: %q", b)
+	}
+	if err := cmdKey([]string{"-o", kf, "-f"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(kf); string(b) == "orig" || !strings.Contains(string(b), "XQR2") {
+		t.Fatalf("unexpected replaced key: %q", b)
+	}
+	if err := cmdKey([]string{"-o", tmp, "-f"}); err == nil {
+		t.Fatal("cmdKey accepted directory")
+	}
+	if err := cmdKey([]string{"-o", filepath.Join(tmp, "bad") + string(os.PathSeparator)}); err == nil {
+		t.Fatal("cmdKey accepted trailing separator")
+	}
+	ents, _ := os.ReadDir(tmp)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".xqr-key-") {
+			t.Fatalf("temp key leaked: %s", e.Name())
+		}
+	}
+}

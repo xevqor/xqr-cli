@@ -16,7 +16,7 @@ import (
 	"github.com/xevqor/xqr-cli/internal/xqr2"
 )
 
-const cliVersion = "xqr 2.1.31 (XQR2)"
+const cliVersion = "xqr 2.1.32 (XQR2)"
 
 func defaultVaultName() (string, error) {
 	for i := 0; i < 32; i++ {
@@ -25,7 +25,7 @@ func defaultVaultName() (string, error) {
 			return "", err
 		}
 		name := fmt.Sprintf("xevqorvault%d.xqr", 100000+n.Int64())
-		if _, err := os.Stat(name); os.IsNotExist(err) {
+		if _, err := os.Lstat(name); os.IsNotExist(err) {
 			return name, nil
 		}
 	}
@@ -38,7 +38,7 @@ func main() {
 	go func() {
 		<-sigCh
 		restoreActiveTerminal()
-		xqr2.CleanupTempFiles()
+		xqr2.ShutdownCleanup()
 		fmt.Fprintln(os.Stderr, "\nInterrupted; cleaned temporary files.")
 		os.Exit(130)
 	}()
@@ -67,6 +67,9 @@ func main() {
 	}
 	if len(args) == 0 {
 		printHelp()
+		if xqr2.WaitIfShuttingDown() {
+			select {}
+		}
 		os.Exit(0)
 	}
 	sub := args[0]
@@ -88,6 +91,9 @@ func main() {
 	default:
 		if strings.HasPrefix(sub, "-") {
 			printHelp()
+			if xqr2.WaitIfShuttingDown() {
+				select {}
+			}
 			os.Exit(2)
 		}
 		if strings.HasSuffix(strings.ToLower(sub), ".xqr") {
@@ -95,6 +101,9 @@ func main() {
 		} else {
 			err = cmdEnc(args)
 		}
+	}
+	if xqr2.WaitIfShuttingDown() {
+		select {}
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -616,34 +625,11 @@ func cmdKey(rawArgs []string) error {
 		return err
 	}
 	if outPath != "" {
-		if force {
-			if err := os.Remove(outPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		kf, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("key file %q already exists (refusing to overwrite; pass -f to force)", outPath)
-			}
-			return err
-		}
 		body := []byte(fmt.Sprintf("# %s key (XQR2)\n# public key: %s\n%s\n", label, pub, priv))
 		defer xqr2.Zeroize(body)
-		if _, err := kf.Write(body); err != nil {
-			_ = kf.Close()
-			_ = os.Remove(outPath)
+		if err := xqr2.WriteSecretFile(outPath, body, force); err != nil {
 			return err
 		}
-		if err := kf.Sync(); err != nil {
-			_ = kf.Close()
-			_ = os.Remove(outPath)
-			return err
-		}
-		if err := kf.Close(); err != nil {
-			return err
-		}
-		xqr2.SyncParentDir(filepath.Dir(outPath))
 		fmt.Printf("Saved %s key -> %s\nPublic key: %s\n", label, safeTerm(outPath), safeTerm(pub))
 		return nil
 	}

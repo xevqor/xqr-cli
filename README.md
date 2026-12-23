@@ -19,38 +19,38 @@
 
 ---
 
-## Installation & Verification (`v2.1.31`)
+## Installation & Verification (`v2.1.32`)
 
-Download the static binary for your platform from [GitHub Releases (`v2.1.31`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.1.31) and verify its digest against `SHA256SUMS.txt`:
+Download the static binary for your platform from [GitHub Releases (`v2.1.32`)](https://github.com/xevqor/xqr-cli/releases/tag/v2.1.32) and verify its digest against `SHA256SUMS.txt`:
 
-| Platform | Binary Asset | SHA-256 Checksum (`v2.1.31`) |
+| Platform | Binary Asset | SHA-256 Checksum (`v2.1.32`) |
 | :--- | :--- | :--- |
-| **Android (Termux ARM64)** | `xqr-android-arm64` | `d770ebbca6290c7879205b4a74cf8ddf5cbd6f17088cc02aa8b6a5942c5000f2` |
-| **Linux (x86_64)** | `xqr-linux-amd64` | `754701a67b1aa6a3940be8e669c4d5e99e880eae0472e5bf7625ab55abed5ad4` |
-| **Linux (ARM64)** | `xqr-linux-arm64` | `6b039ed8c9c41e5179b8ef26fe67f3c29bc67f5d77ec897d7ee2ed2502f79282` |
-| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `d19d137dae5d0f62127b270622834d9b1abd18e8e57487dd34497bfae3ad6450` |
-| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `1d77b5280d21000655629f9eaaa847501bb87f01b9b6f4428971d5abb2b2807e` |
-| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `2494825318f7d0578fe41a87cd2d1e9366a39be3d5a4fd84409d214dc10dc1f8` |
+| **Android (Termux ARM64)** | `xqr-android-arm64` | `b7e7be907471c1ef2f46d8f21c5f861142581498a44d51a968907c4b356bcc3a` |
+| **Linux (x86_64)** | `xqr-linux-amd64` | `aeb385647de0ad76d39c82f9023cd0cbfcffa95ce64cdaa296a27c09498f1ec4` |
+| **Linux (ARM64)** | `xqr-linux-arm64` | `73bd1b7036e7eff49e3d808ac014bf2af2b8a6e37a5cc3d138373c6605a0ceda` |
+| **macOS (Apple Silicon)** | `xqr-macos-arm64` | `770bd969bdb7b2518d9e5e1de82221b577c6e10099b617f412418e1f836d61c4` |
+| **macOS (Intel x86_64)** | `xqr-macos-amd64` | `8fe0a1afa959738b05a8f4d9ab114fad17577813338c51e384b0c15cb2af374a` |
+| **Windows (x86_64)** | `xqr-windows-amd64.exe` | `c978de77baf92f4282de32f4beda1fc0362cc3349e095f21029e02bff6bfc4ab` |
 
 ### Quick Install & Provenance Verification
 
 ```bash
 # Android (Termux)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.31/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.32/xqr-android-arm64 && chmod +x xqr-android-arm64 && mv xqr-android-arm64 "$PREFIX/bin/xqr"
 
 # Linux (x86_64)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.31/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.32/xqr-linux-amd64 && chmod +x xqr-linux-amd64 && sudo mv xqr-linux-amd64 /usr/local/bin/xqr
 
 # macOS (Apple Silicon)
-curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.31/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
+curl -fLO https://github.com/xevqor/xqr-cli/releases/download/v2.1.32/xqr-macos-arm64 && chmod +x xqr-macos-arm64 && xattr -cr xqr-macos-arm64 && sudo mv xqr-macos-arm64 /usr/local/bin/xqr
 
 # Windows (PowerShell)
-curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.1.31/xqr-windows-amd64.exe -o xqr.exe
+curl.exe -fL https://github.com/xevqor/xqr-cli/releases/download/v2.1.32/xqr-windows-amd64.exe -o xqr.exe
 
 # Verify checksums & Ed25519 Git tag signature (SHA256:MgGinAzd0JMr1mHeWICPGL3gjBFSAjKoHeHnE5QwSSU)
 sha256sum -c SHA256SUMS.txt
 echo '273756228+xevqor@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SwP3qJ6lV1fmE3l4a1v/Za0ulcueqDrCa7Fnh3pvT' > allowed_signers
-git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.1.31
+git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.1.32
 ```
 
 ---
@@ -73,7 +73,7 @@ git -c gpg.ssh.allowedSignersFile=allowed_signers verify-tag v2.1.31
 | :--- | :--- |
 | `-o <path>` | Explicit output file or directory (omitting `-o` on `enc` emits CSPRNG `xevqorvault<6-digits>.xqr`). |
 | `-f`, `--force` | Allow overwriting an existing target or key file (never allows overwriting the active input archive). |
-| `-r <pub/file>` | Recipient `X25519` public key (`xqrpk1_*` string or key file path; repeatable up to 4 recipients). |
+| `-r <pub/file>` | Recipient `X25519` public key (`xqrpk1_*` string or key file path; repeatable up to 4 recipients; repeat `-r` instead of comma-separating so paths with commas work). |
 | `-p`, `--pass` | Require passphrase (enables `Hybrid` mode `0x03` when combined with `-r`). |
 | `-i <priv/file>` | Your `X25519` private key (`xqrsk1_*` or key file path) for decryption. |
 | `-k <file>` | Optional binary keyfile mixed into key derivation via `HMAC-SHA512`. |
@@ -126,6 +126,7 @@ xqr info vault.xqr -u -i my.key -t sig.key
 
 ## Security Hardening & Build from Source
 
+* **Non-Wire Security Hardening (`v2.1.32`):** Adds `shuttingDown` registry guards and race-safe cleanup, switches `cmdKey` to atomic symlink-safe `xqr2.WriteSecretFile` (temp `0600` + `Sync` + `Close` + rename; rejects directories and trailing separators) and `defaultVaultName` to `os.Lstat`, enforces `os.Lstat` no-clobber and non-`ErrNotExist` error propagation in `commitStagedFile`, `commitSingleFileTracked`, `ensureDirTracked`, and single-file `DecryptArchive`, and adds fail-fast directory overwrite checks plus tracked directory rollback (`rollbackDirs`) in `EncryptArchive`/`DecryptArchive` while preserving `.XQR` v2 wire parity.
 * **Non-Wire Security Hardening (`v2.1.31`):** Switches `cmdKey` to `buildValueFlags(fs)` (fixing `--o` reordering) and adds `SyncParentDir` on key writes, separates backup/new-file signal registries (`stageBackup`, `commitStagedFile`, `claimBackup`, `claimBundleNew`) so `SIGINT`/`SIGTERM` restores `.xqr-bak-*` targets safely, pre-checks directory collisions before backups, guards `ensureDirTracked` against `os.ErrExist` races, moves `-r` to `pathList` (drops unused `stringList`), notes library `MaxCompressedSize` defaults in code comments, and aligns `allowed_signers` email with commit signing identity while preserving `.XQR` v2 wire parity.
 * **Non-Wire Security Hardening (`v2.1.3`):** Rejects duplicate case-folded/sanitized bundle paths and paths outside `1..4096 B`, rejects explicit symlinks/FIFOs (skips non-regular entries during folder walk with warning) and `0`-byte keyfiles, adds TOCTOU `(size, modTime)` + streaming SHA-256 checks during encryption, enforces a default `4 GiB` cap for compressed vaults (`--max-size 0` disables; uncompressed vaults check `expected <= fileSize` post-AEAD), isolates `probeHidden` from outer unlocks, backs up targets for atomic rollback on `Overwrite=true` bundle failures, tracks created dirs for signal cleanup, adds parent-dir `fsync`, hardens `reorderFlags` (`--`), `pathList` (`--hidden` commas), `cmdInfo` (`-u` gating), fail-closed echo errors, and manifest invariants while preserving `.XQR` v2 wire parity.
 * **Threat Model Notes (`XQR2`):** Public header ECC flag and `1 MB` decoy alignment remain observable (`--hidden` requires `--no-ecc`); header bytes `5..7` are outside AAD/transcript for web re-key compatibility; Go `Zeroize` is best-effort under GC; Ed25519 V2 signatures bind canonical JSON manifest transcripts.

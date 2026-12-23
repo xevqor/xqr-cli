@@ -787,3 +787,183 @@ func TestV2131HardeningMore(t *testing.T) {
 		t.Fatal("nonDir removed")
 	}
 }
+
+func resetShutdownForTest() {
+	activeTempMu.Lock()
+	shuttingDown = false
+	shutdownDone = nil
+	activeTempMu.Unlock()
+	CleanupTempFiles()
+}
+
+func TestV2132ShutdownGuards(t *testing.T) {
+	defer resetShutdownForTest()
+	tmp := t.TempDir()
+	dst := filepath.Join(tmp, "orig.txt")
+	_ = os.WriteFile(dst, []byte("OLD"), 0600)
+	bf, err := createTempTracked(tmp, ".xqr-bak-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := bf.Name()
+	_ = bf.Close()
+	sf, err := createTempTracked(tmp, ".xqr-dec-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := sf.Name()
+	_, _ = sf.WriteString("NEW")
+	_ = sf.Close()
+	ShutdownCleanup()
+	if !WaitIfShuttingDown() {
+		t.Fatal("want true")
+	}
+	if _, err := createTempTracked(tmp, ".xqr-*"); err != errShuttingDown {
+		t.Fatalf("ct: %v", err)
+	}
+	if err := stageBackup(dst, bp); err != errShuttingDown {
+		t.Fatalf("sb: %v", err)
+	}
+	if err := commitStagedFile(sp, dst, true); err != errShuttingDown {
+		t.Fatalf("cs: %v", err)
+	}
+	if err := commitSingleFile(sp, dst, false); err != errShuttingDown {
+		t.Fatalf("cg: %v", err)
+	}
+	var cr []string
+	if err := ensureDirTracked(filepath.Join(tmp, "sub"), &cr); err != errShuttingDown {
+		t.Fatalf("ed: %v", err)
+	}
+	if finalizeBundle(nil, nil, nil) {
+		t.Fatal("fb should be false")
+	}
+	late := filepath.Join(tmp, "late.tmp")
+	_ = os.WriteFile(late, []byte("x"), 0600)
+	RegisterTempFile(late)
+	if _, err := os.Lstat(late); err == nil {
+		t.Fatal("late file left")
+	}
+	ld := filepath.Join(tmp, "latedir")
+	_ = os.Mkdir(ld, 0700)
+	RegisterTempDir(ld)
+	if _, err := os.Lstat(ld); err == nil {
+		t.Fatal("late dir left")
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "OLD" {
+		t.Fatalf("dst: %v %q", err, got)
+	}
+	if m, _ := filepath.Glob(filepath.Join(tmp, ".xqr-*")); len(m) != 0 {
+		t.Fatalf("leaked: %v", m)
+	}
+}
+
+func TestV2132ShutdownRace(t *testing.T) {
+	defer resetShutdownForTest()
+	for i := 0; i < 60; i++ {
+		resetShutdownForTest()
+		tmp := t.TempDir()
+		dst := filepath.Join(tmp, "f.txt")
+		_ = os.WriteFile(dst, []byte("OLD"), 0600)
+		bf, err := createTempTracked(tmp, ".xqr-bak-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bp := bf.Name()
+		_ = bf.Close()
+		sf, err := createTempTracked(tmp, ".xqr-dec-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := sf.Name()
+		_, _ = sf.WriteString("NEW")
+		_ = sf.Close()
+		done := make(chan struct{})
+		go func() { defer close(done); ShutdownCleanup() }()
+		bks := []backupEntry{{bak: bp, dst: dst}}
+		if stageBackup(dst, bp) == nil {
+			if commitStagedFile(sp, dst, true) == nil && finalizeBundle(bks, nil, nil) {
+				_ = os.Remove(bp)
+				UnregisterTempFile(bp)
+			} else {
+				rollbackBundle([]string{sp}, nil, bks, nil)
+			}
+		}
+		<-done
+		got, err := os.ReadFile(dst)
+		if err != nil || (string(got) != "OLD" && string(got) != "NEW") {
+			t.Fatalf("iter %d dst=%q err=%v", i, got, err)
+		}
+		if m, _ := filepath.Glob(filepath.Join(tmp, ".xqr-*")); len(m) != 0 {
+			t.Fatalf("iter %d leaked: %v", i, m)
+		}
+	}
+}
+
+func TestV2132WriteSecretAndCommitDirs(t *testing.T) {
+	tmp := t.TempDir()
+	nest := filepath.Join(tmp, "x", "y")
+	var c []string
+	if err := ensureDirTracked(nest, &c); err != nil {
+		t.Fatal(err)
+	}
+	s := filepath.Join(nest, "o.tmp")
+	_ = os.WriteFile(s, []byte("ok"), 0600)
+	if err := commitSingleFileTracked(s, filepath.Join(nest, "o.bin"), true, c); err != nil {
+		t.Fatal(err)
+	}
+	activeTempMu.Lock()
+	left := len(activeTempDirs)
+	activeTempMu.Unlock()
+	if left != 0 {
+		t.Fatalf("activeTempDirs leaked: %d", left)
+	}
+	activeTempMu.Lock()
+	shuttingDown = true
+	activeTempMu.Unlock()
+	defer func() {
+		activeTempMu.Lock()
+		shuttingDown = false
+		activeTempMu.Unlock()
+	}()
+	sdOut := filepath.Join(tmp, "sd", "k.key")
+	if err := WriteSecretFile(sdOut, []byte("s"), false); err != errShuttingDown {
+		t.Fatalf("expected errShuttingDown, got %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(tmp, "sd")); !os.IsNotExist(err) {
+		t.Fatal("WriteSecretFile created dir during shutdown")
+	}
+}
+
+func TestV2132FsAndSecretGuards(t *testing.T) {
+	tmp := t.TempDir()
+	dst := filepath.Join(tmp, "dst.txt")
+	src := filepath.Join(tmp, "src.tmp")
+	_ = os.WriteFile(dst, []byte("keep"), 0600)
+	_ = os.WriteFile(src, []byte("new"), 0600)
+	if err := commitStagedFile(src, dst, false); err == nil {
+		t.Fatal("commitStagedFile overwrote dst")
+	}
+	if err := commitSingleFileTracked(src, dst, true, nil); err == nil {
+		t.Fatal("commitSingleFileTracked overwrote dst")
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "keep" {
+		t.Fatalf("dst mutated: %q", b)
+	}
+	fdir := filepath.Join(tmp, "file")
+	_ = os.WriteFile(fdir, []byte("x"), 0600)
+	var cd []string
+	if err := ensureDirTracked(filepath.Join(fdir, "sub"), &cd); err == nil {
+		t.Fatal("expected ENOTDIR")
+	}
+	nest := filepath.Join(tmp, "a", "b")
+	if err := ensureDirTracked(nest, &cd); err != nil {
+		t.Fatal(err)
+	}
+	rollbackDirs(cd)
+	if _, err := os.Lstat(filepath.Join(tmp, "a")); !os.IsNotExist(err) {
+		t.Fatal("rollbackDirs left dir")
+	}
+	if _, err := EncryptArchive(EncryptOptions{OutputPath: tmp, Overwrite: true}); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("expected dir err, got %v", err)
+	}
+}
